@@ -1,0 +1,12 @@
+{
+  "name": "IN_TOOL",
+  "type": "extension",
+  "builtin": "False",
+  "rocket_mode_compatible": "False",
+  "description": "Развивающийся набор инструментов pyRevit для Revit.",
+  "author": "chttIE",
+  "author_profile": "https://github.com/chttIE",
+  "url": "https://github.com/chttIE/IN_TOOL.git",
+  "website": "https://github.com/chttIE/IN_TOOL",
+  "dependencies": []
+}

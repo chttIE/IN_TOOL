@@ -12,6 +12,6 @@ foreach ($y in @(24, 43, 62)) {
 $graphics.FillRectangle($orange, 75, 23, 9, 48)
 $points = [System.Drawing.Point[]]@((New-Object System.Drawing.Point 66,34), (New-Object System.Drawing.Point 79,16), (New-Object System.Drawing.Point 93,34))
 $graphics.FillPolygon($orange, $points)
-$path = Join-Path $PSScriptRoot '../IN_TOOL.extension/IN_TOOL.tab/COORD.panel/FillFloor.pushbutton/icon.png'
+$path = Join-Path $PSScriptRoot '../IN_TOOL.tab/COORD.panel/FillFloor.pushbutton/icon.png'
 $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
 $graphics.Dispose(); $orange.Dispose(); $dark.Dispose(); $bitmap.Dispose()

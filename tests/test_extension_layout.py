@@ -1,0 +1,25 @@
+import json
+import pathlib
+import shutil
+import tempfile
+import unittest
+
+
+class ExtensionLayoutTests(unittest.TestCase):
+    def test_manager_clone_layout(self):
+        root = pathlib.Path(__file__).parents[1]
+        with tempfile.TemporaryDirectory() as temp:
+            installed = pathlib.Path(temp) / 'IN_TOOL.extension'
+            installed.mkdir()
+            shutil.copy(root / 'extension.json', installed)
+            shutil.copytree(root / 'IN_TOOL.tab', installed / 'IN_TOOL.tab')
+            self.assertFalse((root / 'IN_TOOL.extension').exists())
+            self.assertEqual(json.loads((installed / 'extension.json').read_text(encoding='utf-8'))['name'], 'IN_TOOL')
+            panel = installed / 'IN_TOOL.tab' / 'COORD.panel'
+            for name in ('bundle.yaml', 'FillFloor.pushbutton/bundle.yaml',
+                         'FillFloor.pushbutton/icon.png', 'FillFloor.pushbutton/script.py'):
+                self.assertTrue((panel / name).is_file(), name)
+
+
+if __name__ == '__main__':
+    unittest.main()

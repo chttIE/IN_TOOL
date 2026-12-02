@@ -3,7 +3,7 @@ import importlib.util
 import pathlib
 import unittest
 
-path = pathlib.Path(__file__).parents[1] / 'IN_TOOL.extension/IN_TOOL.tab/COORD.panel/FillFloor.pushbutton/script.py'
+path = pathlib.Path(__file__).parents[1] / 'IN_TOOL.tab/COORD.panel/FillFloor.pushbutton/script.py'
 spec = importlib.util.spec_from_file_location('fill_floor', str(path))
 command = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(command)
