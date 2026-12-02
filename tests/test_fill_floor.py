@@ -16,6 +16,7 @@ class Parameter:
         self.value, self.HasValue, self.set_calls = value, has_value, 0
     def AsString(self): return self.value
     def AsInteger(self): return self.value
+    def AsDouble(self): return self.value
     def Set(self, value):
         self.value, self.HasValue = value, True
         self.set_calls += 1
@@ -54,6 +55,7 @@ class DB:
     class StorageType:
         String = 'string'
         Integer = 'integer'
+        Double = 'double'
 
 
 class Tests(unittest.TestCase):
@@ -79,6 +81,24 @@ class Tests(unittest.TestCase):
             Level('00 Этаж', [unset]), Level('0 Этаж', [assigned])], DB)
         self.assertEqual((len(updated), len(unchanged), len(skipped)), (1, 1, 0))
         self.assertEqual((unset.set_calls, assigned.set_calls), (1, 0))
+
+    def test_double_values_and_unsupported_type(self):
+        positive, negative, same = Parameter(0.0), Parameter(0.0), Parameter(-1.0)
+        unset_zero, assigned_zero, unsupported = Parameter(0.0, False), Parameter(0.0), Parameter(None)
+        for parameter in (positive, negative, same, unset_zero, assigned_zero):
+            parameter.StorageType = 'double'
+        unsupported.StorageType = 'element_id'
+        updated, unchanged, skipped = command.fill_levels([
+            Level('01 Этаж_0.000_СТЛБ', [positive]),
+            Level('-02 Этаж_-9.900_СТЛБ', [negative]),
+            Level('-01 Этаж_-6.000_СТЛБ', [same]),
+            Level('00 Этаж', [unset_zero]), Level('0 Этаж', [assigned_zero]),
+            Level('03 Этаж', [unsupported])], DB)
+        self.assertEqual((len(updated), len(unchanged), len(skipped)), (3, 2, 1))
+        self.assertEqual((positive.value, negative.value, unset_zero.value), (1.0, -2.0, 0.0))
+        self.assertTrue(all(type(p.value) is float for p in (positive, negative, unset_zero)))
+        self.assertEqual((same.set_calls, unset_zero.set_calls, assigned_zero.set_calls), (0, 1, 0))
+        self.assertEqual(skipped[0][1], 'неподдерживаемый тип параметра')
 
     def test_commit_failure_is_not_reported_as_success(self):
         Transaction.fail_commit = True

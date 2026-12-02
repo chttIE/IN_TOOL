@@ -47,6 +47,12 @@ def fill_levels(doc, db):
                         if parameter.HasValue and parameter.AsInteger() == value:
                             unchanged.append(name)
                             continue
+                    elif parameter.StorageType == db.StorageType.Double:
+                        value = float(number)
+                        reason = None
+                        if parameter.HasValue and parameter.AsDouble() == value:
+                            unchanged.append(name)
+                            continue
                     else:
                         reason = 'неподдерживаемый тип параметра'
                 if reason:
