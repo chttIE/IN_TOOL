@@ -24,7 +24,7 @@ class Parameter:
 
 
 class Level:
-    def __init__(self, name, parameters): self.Name, self.parameters = name, parameters
+    def __init__(self, name, parameters): self.Name, self.parameters, self.Id = name, parameters, object()
     def GetParameters(self, name): return self.parameters
 
 
@@ -98,7 +98,44 @@ class Tests(unittest.TestCase):
         self.assertEqual((positive.value, negative.value, unset_zero.value), (1.0, -2.0, 0.0))
         self.assertTrue(all(type(p.value) is float for p in (positive, negative, unset_zero)))
         self.assertEqual((same.set_calls, unset_zero.set_calls, assigned_zero.set_calls), (0, 1, 0))
-        self.assertEqual(skipped[0][1], 'неподдерживаемый тип параметра')
+        self.assertEqual(skipped[0]['reason'], 'неподдерживаемый тип параметра')
+
+    def test_report_values_links_and_escaping(self):
+        class Reject(Parameter):
+            def Set(self, value): return False
+        changed, same, rejected = Parameter('<old>|'), Parameter('2'), Reject('actual')
+        readonly = Parameter('locked')
+        readonly.IsReadOnly = True
+        unset = Parameter(0, False)
+        unset.StorageType = 'integer'
+        levels = [Level('01 Этаж <&|', [changed]), Level('02 Этаж', [same]),
+                  Level('03 Этаж', [rejected]), Level('04 Этаж', [readonly]),
+                  Level('00 Этаж', [unset]), Level('Кровля', [Parameter('roof')]),
+                  Level('05 Этаж', [])]
+        updated, unchanged, skipped = command.fill_levels(levels, DB)
+        self.assertEqual((updated[0]['before'], updated[0]['after']), ('<old>|', '1'))
+        self.assertEqual((updated[1]['before'], updated[1]['after']), ('не задано', 0))
+        self.assertEqual((skipped[0]['before'], skipped[0]['target']), ('actual', 3))
+        self.assertEqual(skipped[1]['before'], 'locked')
+        self.assertEqual(skipped[2]['before'], 'roof')
+        self.assertEqual(skipped[3]['before'], 'нет параметра')
+        class Output:
+            def __init__(self): self.html, self.ids = [], []
+            def print_html(self, value): self.html.append(value)
+            def linkify(self, value):
+                self.ids.append(value)
+                return '<a href="native">link</a>'
+        output = Output()
+        command.print_report(output, 'Doc <&|', updated, unchanged, skipped)
+        html = ''.join(output.html)
+        self.assertEqual(set(output.ids), set(level.Id for level in levels))
+        self.assertIn('Doc &lt;&amp;|', html)
+        self.assertIn('&lt;old&gt;|', html)
+        self.assertIn('<a href="native">link</a>', html)
+        empty = Output()
+        command.print_report(empty, 'Doc', [], [], [])
+        self.assertNotIn('<table>', ''.join(empty.html))
+        self.assertIn('нет уровней', ''.join(empty.html))
 
     def test_commit_failure_is_not_reported_as_success(self):
         Transaction.fail_commit = True
