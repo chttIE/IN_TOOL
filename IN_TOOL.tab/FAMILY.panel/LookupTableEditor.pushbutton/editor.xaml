@@ -1,0 +1,26 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Таблицы поиска семейства" Height="720" Width="1100" MinHeight="480" MinWidth="750" WindowStartupLocation="CenterScreen">
+  <DockPanel Margin="10">
+    <StackPanel DockPanel.Dock="Top">
+      <WrapPanel Margin="0,0,0,6">
+        <Button Content="Выбрать таблицу" Click="choose_table" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Новая" Click="new_table" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Открыть CSV" Click="open_csv" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Сохранить CSV" Click="save_csv" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Применить к семейству" Click="apply" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Формула size_lookup" Click="make_formula" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Очистить формулу" Click="clear_formula" Padding="8,4"/>
+      </WrapPanel>
+      <WrapPanel Margin="0,0,0,6">
+        <Button Content="+ строка" Click="add_row" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="− строка" Click="delete_row" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="+ столбец" Click="add_column" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Изменить заголовок" Click="edit_column" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="− столбец" Click="delete_column" Margin="0,0,5,0" Padding="8,4"/>
+        <Button Content="Вставить TSV" Click="paste_cells" Padding="8,4"/>
+      </WrapPanel>
+      <TextBlock Name="Status" TextWrapping="Wrap" Margin="0,0,0,6"/>
+      <TextBlock Name="FormulaPreview" TextWrapping="Wrap" Margin="0,0,0,6"/>
+    </StackPanel>
+    <DataGrid Name="Grid" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False" CanUserReorderColumns="False" SelectionUnit="Cell" ClipboardCopyMode="ExcludeHeader"/>
+  </DockPanel>
+</Window>
