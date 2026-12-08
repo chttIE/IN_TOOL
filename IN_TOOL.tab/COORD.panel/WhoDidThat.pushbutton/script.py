@@ -167,13 +167,16 @@ class Handler(UI.IExternalEventHandler):
 
 
 class Controller(object):
-    host_kind = 'pyrevit-output-v2'
+    host_kind = 'pyrevit-output-v3'
 
     def __init__(self, uiapp):
         self.uiapp, self.active, self.pending = uiapp, True, False
         self.subscribed, self.failed, self.bootstrapped = False, False, False
         self.last_check, self.state = 0, report.SelectionState()
-        self.auto_refresh, self.pending_auto, self.attempted_signature = False, False, None
+        self.config = script.get_config()
+        auto_refresh = self.config.get_option('auto_refresh', True)
+        self.auto_refresh = auto_refresh if type(auto_refresh) is bool else True
+        self.pending_auto, self.attempted_signature = False, None
         self.force_auto = False
         self.handler = self.event = self.window = self.output = self.browser = None
         self.message_handler, self.closed_handler = self.on_message, self.closed
@@ -224,6 +227,7 @@ class Controller(object):
     def bootstrap(self, snapshot):
         self.output.inject_script(self.javascript.replace('__DATA__', report.json_for_html(snapshot)))
         self.bootstrapped = True
+        self.send({'auto_refresh': self.auto_refresh})
 
     def update(self, uiapp):
         doc, ids, signature = selection(uiapp)
@@ -266,7 +270,14 @@ class Controller(object):
                 self.request()
             elif (isinstance(data, dict) and set(data) == set(('action', 'enabled'))
                   and data['action'] == 'auto_refresh' and type(data['enabled']) is bool):
+                changed = self.auto_refresh != data['enabled']
                 self.auto_refresh = data['enabled']
+                if changed:
+                    try:
+                        self.config.set_option('auto_refresh', self.auto_refresh)
+                        script.save_config()
+                    except Exception as exc:
+                        self.show_error('Не удалось сохранить автообновление: {}'.format(exc))
                 self.send({'auto_refresh': self.auto_refresh})
                 self.force_auto = self.auto_refresh
                 if self.auto_refresh:

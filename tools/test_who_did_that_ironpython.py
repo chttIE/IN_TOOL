@@ -44,7 +44,8 @@ namespace['selection'] = lambda app: (object(), [1], ('doc', (1,)))
 namespace['collect'] = lambda doc, ids: snapshot
 c.update(c.uiapp)
 encoded = report.json_for_html(snapshot)
-assert c.bootstrapped and c.output.scripts[-1] == c.javascript.replace('__DATA__', encoded)
+assert c.bootstrapped and c.output.scripts[-2] == c.javascript.replace('__DATA__', encoded)
+assert json.loads(c.output.scripts[-1][22:-2])['auto_refresh'] is False
 assert json.loads(encoded) == snapshot and all(ord(char) < 128 for char in encoded)
 c.update(c.uiapp)
 reply = json.loads(c.output.scripts[-1][22:-2])

@@ -79,6 +79,8 @@ class InspectorTests(unittest.TestCase):
         c.last_check, c.state = 0, report.SelectionState()
         c.auto_refresh, c.pending_auto, c.attempted_signature = False, False, None
         c.force_auto = False
+        c.config = mock.Mock()
+        ns['script'] = types.SimpleNamespace(save_config=mock.Mock())
         c.event, c.output = mock.Mock(), mock.Mock()
         c.event.Raise.return_value = 'Accepted'
         c.handler = ns['Handler'](c)
@@ -229,13 +231,56 @@ class InspectorTests(unittest.TestCase):
         old_ui = ns['UI']
         ns['UI'] = types.SimpleNamespace(IExternalEventHandler=object,
                                          ExternalEvent=types.SimpleNamespace(Create=lambda handler: event))
-        ns['script'] = types.SimpleNamespace(get_output=mock.Mock(side_effect=RuntimeError('host')))
+        ns['script'] = types.SimpleNamespace(get_config=lambda: mock.Mock(get_option=lambda *args: True), get_output=mock.Mock(side_effect=RuntimeError('host')))
         try:
             with self.assertRaises(RuntimeError):
                 ns['Controller'](object())
             event.Dispose.assert_called_once()
         finally:
             ns['UI'] = old_ui
+
+    def test_auto_setting_persists_and_initializes_ui(self):
+        saved = {}
+        class Config:
+            def get_option(self, key, default):
+                return saved.get(key, default)
+            def set_option(self, key, value):
+                saved[key] = value
+        config = Config()
+        saves = mock.Mock()
+        ns['script'] = types.SimpleNamespace(get_config=lambda: config, save_config=saves)
+        old_ui = ns['UI']
+        ns['UI'] = types.SimpleNamespace(IExternalEventHandler=object,
+                                         ExternalEvent=types.SimpleNamespace(Create=lambda handler: (_ for _ in ()).throw(RuntimeError('stop'))))
+        self.addCleanup(lambda: ns.__setitem__('UI', old_ui))
+        def fresh():
+            c = ns['Controller'].__new__(ns['Controller'])
+            with mock.patch.object(ns['Controller'], 'cleanup'):
+                with self.assertRaises(RuntimeError):
+                    c.__init__(object())
+            c.active, c.bootstrapped, c.output = True, False, mock.Mock()
+            c.javascript = 'snapshot=__DATA__'
+            c.bootstrap({'elements': []})
+            self.assertIn('"auto_refresh": {}'.format(str(c.auto_refresh).lower()), c.output.inject_script.call_args[0][0])
+            return c
+        c = fresh()
+        self.assertTrue(c.auto_refresh)
+        def toggle(c, value):
+            message = __import__('json').dumps({'action': 'auto_refresh', 'enabled': value})
+            c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: message))
+        toggle(c, False)
+        self.assertIs(saved['auto_refresh'], False)
+        self.assertEqual(saves.call_count, 1)
+        c = fresh()
+        self.assertFalse(c.auto_refresh)
+        toggle(c, False)
+        self.assertEqual(saves.call_count, 1)
+        toggle(c, True)
+        self.assertIs(saved['auto_refresh'], True)
+        self.assertTrue(fresh().auto_refresh)
+        self.assertEqual(saves.call_count, 2)
+        saved['auto_refresh'] = 'bad'
+        self.assertTrue(fresh().auto_refresh)
 
     def test_no_document_and_empty_selection(self):
         self.assertIn('Нет активного', ns['collect'](None, [])['message'])
