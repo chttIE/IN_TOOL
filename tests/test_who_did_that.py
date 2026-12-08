@@ -11,6 +11,13 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
 
+class ContextTests(unittest.TestCase):
+    def test_available_in_projects_and_families_without_selection(self):
+        lines = (PATH.parent / 'bundle.yaml').read_text(encoding='utf-8').splitlines()
+        start = lines.index('context:')
+        self.assertEqual(lines[start:start + 4], ['context:', '  any:', '    - doc-project', '    - doc-family'])
+
+
 class ReportTests(unittest.TestCase):
     def test_empty_and_unavailable(self):
         self.assertIn('Выберите', report.render_properties({'elements': []}))

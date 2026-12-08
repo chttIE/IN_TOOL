@@ -1,5 +1,8 @@
 title: "Кто сделал\nэлемент?"
 tooltip: "Авторство и свойства выбранных элементов"
-context: doc
+context:
+  any:
+    - doc-project
+    - doc-family
 engine:
   persistent: true
