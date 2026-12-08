@@ -5,7 +5,7 @@ __persistentengine__ = True
 
 import json
 import re
-from System.Collections.Generic import List, HashSet
+from System.Collections.Generic import List
 from pyrevit import DB, UI, script
 import model
 
@@ -420,9 +420,7 @@ def make_filter(view, request):
     combined = conditions[0] if len(conditions) == 1 else DB.LogicalAndFilter(conditions)
     cats = List[DB.ElementId]()
     cats.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
-    category_set = HashSet[DB.ElementId]()
-    category_set.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
-    if not DB.ParameterFilterElement.ElementFilterIsAcceptableForParameterFilterElement(doc, category_set, combined):
+    if not DB.ParameterFilterElement.ElementFilterIsAcceptableForParameterFilterElement(combined):
         raise ValueError('Revit не поддерживает заданное сочетание условий фильтра.')
     signature = model.signature(scope_guid, scope_values, signatures, not highlight)
     items = list(DB.FilteredElementCollector(doc).OfClass(DB.ParameterFilterElement))
