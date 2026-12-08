@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import unicode_literals
 import json
+import re
 try:
     text_type = unicode
 except NameError:
@@ -8,7 +9,16 @@ except NameError:
 
 
 def json_for_html(value):
-    return (json.dumps(value, ensure_ascii=True).replace('<', '\\u003c')
+    # IronPython 2's ensure_ascii encoder misdecodes mixed Unicode strings.
+    def escape(match):
+        code = ord(match.group())
+        if code <= 0xffff:
+            return '\\u{:04x}'.format(code)
+        code -= 0x10000
+        return '\\u{:04x}\\u{:04x}'.format(0xd800 + (code >> 10), 0xdc00 + (code & 0x3ff))
+
+    serialized = re.sub('[^\x00-\x7f]', escape, json.dumps(value, ensure_ascii=False))
+    return (serialized.replace('<', '\\u003c')
             .replace('>', '\\u003e').replace('&', '\\u0026')
             .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029'))
 

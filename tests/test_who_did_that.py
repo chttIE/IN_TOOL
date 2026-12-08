@@ -20,8 +20,9 @@ exec(compile(source, str(PATH / 'script.py'), 'exec'), ns)
 
 class InspectorTests(unittest.TestCase):
     def test_json_is_script_safe(self):
-        value = '</script>&\u2028\u2029'
+        value = '</script>&\u2028\u2029 Данные · café 😀 \\x41'
         encoded = report.json_for_html({'value': value})
+        self.assertTrue(encoded.isascii())
         self.assertNotIn('<', encoded)
         self.assertNotIn('&', encoded)
         self.assertEqual(__import__('json').loads(encoded)['value'], value)
