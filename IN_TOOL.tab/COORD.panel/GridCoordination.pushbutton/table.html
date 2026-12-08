@@ -1,0 +1,23 @@
+﻿<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><style>
+body{font:14px Segoe UI,sans-serif;margin:20px;color:#202936} h2{margin-bottom:8px} .warning{background:#fff3d4;padding:12px;border-left:4px solid #d59a13} button,select{font:inherit;padding:5px;margin:4px} table{border-collapse:collapse;width:100%;margin-top:12px} th,td{border:1px solid #d7dde3;padding:6px;text-align:left} th{background:#eff3f7;vertical-align:top} th select{width:100%;min-width:105px;height:95px} th button{font-size:12px} #status{padding:10px 0;white-space:pre-wrap} .hint{color:#566;font-size:12px}
+</style></head><body>
+<h2>Координация осей</h2>
+<p class="warning">Фильтры вида влияют на оси проекта и всех связей, использующих настройки основного вида. Связи с отображением по связанному виду могут не измениться. При необходимости настройте ВВ → Связи Revit → Фильтры → По основному виду; настройки связей автоматически не меняются.</p>
+<label>Связь: <select id="link"></select></label><button onclick="request('refresh')">Обновить</button><button onclick="resetFilters()">Сбросить выбор</button><button onclick="request('remove')">Убрать фильтры инструмента с вида</button>
+<div class="hint">В каждом столбце можно выбрать несколько значений (Ctrl). Пустой выбор показывает все. Правила Revit не различают регистр букв. Фильтры по ID, рабочему набору и отсутствующему значению используют снимок имён осей; после изменения связи создайте их заново.</div><div id="status" role="status"></div><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table>
+<script>
+var state=__DATA__, columns=['workset','building','floor','section','name','id'], labels=['Рабочий набор','ADSK_Номер здания','OLP_Этаж','OLP_Номер секции','Имя','ID'];
+function show(v){return v===null?'⟨нет значения⟩':v===''?'⟨пустая строка⟩':v;}
+function send(x){window.chrome.webview.postMessage(x);}
+function request(action,col){var x={action:action,link:document.getElementById('link').value}; if(col){x.column=col;x.values=selected(col);if(!x.values.length){setStatus('Выберите значения в столбце.');return;}}send(x);}
+function setStatus(s){document.getElementById('status').textContent=s;}
+function selected(col){return Array.prototype.map.call(document.getElementById('s_'+col).selectedOptions,function(o){return JSON.parse(o.value);});}
+function resetFilters(){columns.forEach(function(c){var s=document.getElementById('s_'+c);Array.prototype.forEach.call(s.options,function(o){o.selected=false;});});renderRows();}
+function render(){var link=document.getElementById('link'), old=link.value;link.textContent='';state.links.forEach(function(l){var o=document.createElement('option');o.value=l.id;o.textContent=l.name+' (ID '+l.id+')';link.appendChild(o);});link.value=state.data[old]?old:state.default||'';renderHead();}
+function renderHead(){var rows=state.data[document.getElementById('link').value]||[], head=document.getElementById('head');head.textContent='';columns.forEach(function(c,i){var th=document.createElement('th'), title=document.createElement('div'),select=document.createElement('select'), button=document.createElement('button');title.textContent=labels[i];th.appendChild(title);select.id='s_'+c;select.multiple=true;var values=[];rows.forEach(function(r){var v=r[c], k=JSON.stringify(v);if(values.indexOf(k)<0)values.push(k);});values.sort();values.forEach(function(k){var o=document.createElement('option');o.value=k;o.textContent=show(JSON.parse(k));select.appendChild(o);});select.onchange=renderRows;th.appendChild(select);button.textContent='Создать фильтр';button.onclick=function(){request('apply',c);};if(c==='id'||c==='workset'){button.title='По именам осей: снимок текущей связи';}th.appendChild(button);head.appendChild(th);});renderRows();}
+function renderRows(){var rows=state.data[document.getElementById('link').value]||[], body=document.getElementById('body');body.textContent='';var count=0;rows.forEach(function(r){if(!columns.every(function(c){var sel=selected(c);return !sel.length||sel.indexOf(r[c])>=0;}))return;count++;var tr=document.createElement('tr');columns.forEach(function(c){var td=document.createElement('td');td.textContent=show(r[c]);tr.appendChild(td);});body.appendChild(tr);});setStatus('Показано '+count+' из '+rows.length+' осей.');}
+function gridReply(reply){if(reply.data){state=reply.data;render();}if(reply.message)setStatus(reply.message);}
+document.getElementById('link').onchange=renderHead;render();
+</script></body></html>
+

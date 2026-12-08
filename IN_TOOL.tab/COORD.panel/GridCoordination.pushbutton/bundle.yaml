@@ -1,0 +1,5 @@
+title: "Координация\nосей"
+tooltip: "Таблица осей связи и фильтры активного вида"
+context: doc
+engine:
+  persistent: true

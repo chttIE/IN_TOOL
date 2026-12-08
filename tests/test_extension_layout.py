@@ -17,7 +17,10 @@ class ExtensionLayoutTests(unittest.TestCase):
             self.assertEqual(json.loads((installed / 'extension.json').read_text(encoding='utf-8'))['name'], 'IN_TOOL')
             panel = installed / 'IN_TOOL.tab' / 'COORD.panel'
             for name in ('bundle.yaml', 'FillFloor.pushbutton/bundle.yaml',
-                         'FillFloor.pushbutton/icon.png', 'FillFloor.pushbutton/script.py'):
+                         'FillFloor.pushbutton/icon.png', 'FillFloor.pushbutton/script.py',
+                         'GridCoordination.pushbutton/bundle.yaml', 'GridCoordination.pushbutton/icon.png',
+                         'GridCoordination.pushbutton/icon.dark.png', 'GridCoordination.pushbutton/script.py',
+                         'GridCoordination.pushbutton/model.py', 'GridCoordination.pushbutton/table.html'):
                 self.assertTrue((panel / name).is_file(), name)
 
 
