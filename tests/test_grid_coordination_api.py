@@ -6,6 +6,7 @@ import pathlib
 import sys
 import types
 import unittest
+import uuid
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).parents[1]
@@ -55,6 +56,8 @@ class ApiTests(unittest.TestCase):
         self.existing = mock.Mock(Id=71, Name='IN_TOOL GridCoordination view floor')
         self.view = mock.Mock(Id=1, UniqueId='view', IsTemplate=False, ViewTemplateId=-1)
         self.view.GetFilters.return_value = [71, 999]
+        self.view.IsTemporaryViewPropertiesModeEnabled.return_value = False
+        self.view.EnableTemporaryViewPropertiesMode.return_value = True
         self.doc = mock.Mock(IsValidObject=True, IsFamilyDocument=False, IsReadOnly=False)
         self.doc.elements = {}
         self.linked = types.SimpleNamespace(grids=[])
@@ -77,17 +80,21 @@ class ApiTests(unittest.TestCase):
                 CreateHasNoValueParameterRule=lambda pid: ('missing', pid)),
             FilterInverseRule=lambda rule: ('inverse', rule),
             ElementParameterFilter=lambda rules: ('and', rules), LogicalOrFilter=lambda rules: ('or', rules),
+            OverrideGraphicSettings=mock.Mock(), Color=lambda *rgb: rgb,
             SharedParameterElement=types.SimpleNamespace(Lookup=mock.Mock()))
         self.ns = {'DB': self.db, 'UI': types.SimpleNamespace(IExternalEventHandler=object),
                    'List': NetList, 'model': model, 'doc': self.doc, 'json': json,
-                   'output': mock.Mock(), 'external_event': mock.Mock(), 'browser': mock.Mock()}
+                   'output': mock.Mock(), 'external_event': mock.Mock(), 'browser': mock.Mock(),
+                   'owned_temporary_views': [], 'string_types': (str,), 'last_view_info': None, 'uuid': uuid}
         exec(compile(definitions, str(TOOL / 'script.py'), 'exec'), self.ns)
         self.rows = [{'name': 'A', 'floor': '1', 'id': '101', 'workset': 'W'},
                      {'name': 'B', 'floor': None, 'id': '102', 'workset': 'Z'},
                      {'name': 'C', 'floor': '', 'id': '103', 'workset': 'W'}]
         self.ns['collect'] = lambda: {'data': {'5': self.rows}}
         self.ns['host_parameter'] = mock.Mock(return_value=self.pid)
-        self.ns['find_owned'] = lambda view, col: self.existing
+        self.ns['find_owned'] = lambda view, col: self.existing if not col.startswith('temp_') else None
+        self.temp_filter = mock.Mock(Id=72)
+        self.db.ParameterFilterElement.Create.return_value = self.temp_filter
 
     def apply(self, column='floor', values=None):
         self.ns['make_filter'](self.view, {'column': column, 'link': '5', 'values': values or ['1']})
@@ -157,7 +164,7 @@ class ApiTests(unittest.TestCase):
             self.ns['remove_filters'](self.view)
         self.trans.RollBack.assert_called_once()
 
-    def test_other_document_invalid_document_and_template_control_rejected(self):
+    def test_other_document_invalid_document_and_template_control_allowed(self):
         app = types.SimpleNamespace(ActiveUIDocument=types.SimpleNamespace(Document=self.doc, ActiveView=self.view))
         self.doc.Equals.return_value = False
         with self.assertRaises(ValueError):
@@ -171,10 +178,130 @@ class ApiTests(unittest.TestCase):
         template = mock.Mock()
         template.GetNonControlledTemplateParameterIds.return_value = []
         self.doc.GetElement.return_value = template
-        with self.assertRaises(ValueError):
-            self.ns['active_view'](app)
+        self.assertIs(self.ns['active_view'](app), self.view)
         template.GetNonControlledTemplateParameterIds.return_value = [-20]
         self.assertIs(self.ns['active_view'](app), self.view)
+
+    def test_templated_apply_owns_mode_only_after_commit_and_restores(self):
+        self.view.ViewTemplateId = 44
+        template = mock.Mock(Name='Template')
+        template.GetNonControlledTemplateParameterIds.return_value = []
+        self.doc.GetElement.side_effect = lambda value: template if value == 44 else self.link
+        self.doc.Equals.return_value = True
+        self.view.CanEnableTemporaryViewPropertiesMode.return_value = True
+        self.apply()
+        self.view.EnableTemporaryViewPropertiesMode.assert_called_once_with(1)
+        self.assertEqual(len(self.ns['owned_temporary_views']), 1)
+        self.view.IsTemporaryViewPropertiesModeEnabled.return_value = True
+        self.ns['restore_view'](self.view)
+        self.view.EnableTemporaryViewPropertiesMode.assert_called_with(-1)
+        self.assertEqual(self.ns['owned_temporary_views'], [])
+
+    def test_temporary_failure_and_existing_user_mode(self):
+        self.view.ViewTemplateId = 44
+        template = mock.Mock()
+        template.GetNonControlledTemplateParameterIds.return_value = []
+        self.doc.GetElement.side_effect = lambda value: template if value == 44 else self.link
+        self.view.CanEnableTemporaryViewPropertiesMode.return_value = True
+        self.view.SetFilterVisibility.side_effect = RuntimeError('failure')
+        with self.assertRaises(RuntimeError):
+            self.apply()
+        self.assertEqual(self.ns['owned_temporary_views'], [])
+        self.trans.RollBack.assert_called_once()
+        self.view.SetFilterVisibility.side_effect = None
+        self.view.EnableTemporaryViewPropertiesMode.reset_mock()
+        self.view.IsTemporaryViewPropertiesModeEnabled.return_value = True
+        self.apply()
+        self.view.EnableTemporaryViewPropertiesMode.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.ns['restore_view'](self.view)
+
+    def test_restore_failure_and_stale_or_other_document_ownership(self):
+        self.doc.Equals.return_value = True
+        self.ns['owned_temporary_views'].append({'doc': self.doc, 'view': 'view', 'token': 'abc', 'owned': True})
+        self.view.IsTemporaryViewPropertiesModeEnabled.return_value = True
+        self.view.EnableTemporaryViewPropertiesMode.side_effect = RuntimeError('failure')
+        with self.assertRaises(RuntimeError):
+            self.ns['restore_view'](self.view)
+        self.assertEqual(len(self.ns['owned_temporary_views']), 1)
+        self.trans.RollBack.assert_called_once()
+        self.doc.Equals.return_value = False
+        self.assertIsNone(self.ns['ownership'](self.view))
+        self.doc.Equals.return_value = True
+        self.view.IsTemporaryViewPropertiesModeEnabled.return_value = False
+        self.ns['view_info'](self.view)
+        self.assertEqual(self.ns['owned_temporary_views'], [])
+
+    def test_highlight_matches_and_uses_positive_name_rules_and_color(self):
+        self.ns['make_filter'](self.view, {'action': 'highlight', 'link': '5',
+                                       'selected': {'workset': ['W'], 'floor': ['1', '']}, 'color': '#12aBef'})
+        self.ns['host_parameter'].assert_called_once_with(self.link, 'name')
+        rules = self.existing.SetElementFilter.call_args.args[0]
+        self.assertEqual(rules[0], 'or')
+        self.assertCountEqual([rule[1][2] for rule in rules[1]], ['A', 'C'])
+        self.view.SetFilterVisibility.assert_called_once_with(71, True)
+        graphics = self.db.OverrideGraphicSettings.return_value
+        graphics.SetProjectionLineColor.assert_called_once_with((18, 171, 239))
+        graphics.SetCutLineColor.assert_called_once_with((18, 171, 239))
+        self.view.SetFilterOverrides.assert_called_once_with(71, graphics)
+
+    def test_invalid_highlight_requests_never_write(self):
+        requests = [({'floor': ['1']}, '#xyz000'), ({'floor': '1'}, '#000000'),
+                    ({'unknown': ['1']}, '#000000'), ({'floor': ['stale']}, '#000000'),
+                    ({'floor': ['1'], 'workset': ['Z']}, '#000000')]
+        for selected, color in requests:
+            with self.assertRaises(ValueError):
+                self.ns['make_filter'](self.view, {'action': 'highlight', 'link': '5', 'selected': selected, 'color': color})
+        self.db.Transaction.assert_not_called()
+
+    def test_temporary_filter_isolates_baseline_and_reuses_period(self):
+        self.doc.Equals.return_value = True
+        self.view.IsTemporaryViewPropertiesModeEnabled.return_value = True
+        self.ns['make_filter'](self.view, {'column': 'floor', 'link': '5', 'values': ['1']})
+        self.existing.SetElementFilter.assert_not_called()
+        self.view.RemoveFilter.assert_called_once_with(71)
+        self.view.AddFilter.assert_called_once_with(72)
+        created_name = self.db.ParameterFilterElement.Create.call_args.args[1]
+        self.assertIn(' temp_', created_name)
+        self.assertFalse(self.ns['owned_temporary_views'][0]['owned'])
+        token = self.ns['owned_temporary_views'][0]['token']
+        self.view.GetFilters.return_value = [72]
+        self.ns['find_owned'] = lambda view, col: self.temp_filter if col == 'temp_{}_floor'.format(token) else self.existing
+        self.ns['make_filter'](self.view, {'column': 'floor', 'link': '5', 'values': ['1']})
+        self.temp_filter.SetElementFilter.assert_called_once()
+        self.db.ParameterFilterElement.Create.assert_called_once()
+        self.view.EnableTemporaryViewPropertiesMode.assert_not_called()
+
+    def test_highlight_accepts_empty_column_selections(self):
+        self.ns['make_filter'](self.view, {'action': 'highlight', 'link': '5',
+                                       'selected': {'floor': [], 'name': []}, 'color': '#abcdef'})
+        rules = self.existing.SetElementFilter.call_args.args[0]
+        self.assertCountEqual([rule[1][2] for rule in rules[1]], ['A', 'B', 'C'])
+
+    def test_enable_temporary_false_rolls_back_before_filter_write(self):
+        self.view.ViewTemplateId = 44
+        template = mock.Mock()
+        template.GetNonControlledTemplateParameterIds.return_value = []
+        self.doc.GetElement.side_effect = lambda value: template if value == 44 else self.link
+        self.view.CanEnableTemporaryViewPropertiesMode.return_value = True
+        self.view.EnableTemporaryViewPropertiesMode.return_value = False
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.trans.RollBack.assert_called_once()
+        self.existing.SetElementFilter.assert_not_called()
+        self.db.ParameterFilterElement.Create.assert_not_called()
+        self.assertEqual(self.ns['owned_temporary_views'], [])
+
+    def test_restore_false_rolls_back_and_keeps_ownership(self):
+        self.doc.Equals.return_value = True
+        self.ns['owned_temporary_views'].append({'doc': self.doc, 'view': 'view', 'token': 'abc', 'owned': True})
+        self.view.IsTemporaryViewPropertiesModeEnabled.return_value = True
+        self.view.EnableTemporaryViewPropertiesMode.return_value = False
+        with self.assertRaises(ValueError):
+            self.ns['restore_view'](self.view)
+        self.trans.RollBack.assert_called_once()
+        self.trans.Commit.assert_not_called()
+        self.assertEqual(len(self.ns['owned_temporary_views']), 1)
 
     def test_guid_and_binding_are_verified_not_same_parameter_name(self):
         # Restore the actual function replaced by a spy in setup.
