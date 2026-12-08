@@ -191,14 +191,28 @@ def host_parameter(link, column):
     shared = DB.SharedParameterElement.Lookup(doc, Guid(guid))
     if shared is None:
         raise ValueError('Общий параметр отсутствует в проекте. Добавьте его с тем же GUID и привяжите к категории «Оси».')
-    iterator = doc.ParameterBindings.ForwardIterator()
-    bound = False
-    while iterator.MoveNext():
-        if iterator.Key.Id == shared.Id:
-            bound = iterator.Current.Categories.Contains(doc.Settings.Categories.get_Item(DB.BuiltInCategory.OST_Grids))
-            break
-    if not bound:
-        raise ValueError('Привяжите общий параметр к категории «Оси» в проекте.')
+    source = link.GetLinkDocument()
+    source_param = parameter_for_grid(linked_grids[0], column)
+    name = source_param.Definition.Name
+    if shared.GetDefinition().Name != name:
+        raise ValueError('Параметр «{}»: имя общего параметра с тем же GUID в проекте отличается: «{}».'.format(name, shared.GetDefinition().Name))
+    for other in DB.FilteredElementCollector(doc).OfClass(DB.SharedParameterElement):
+        if other.GetDefinition().Name == name and str(other.GuidValue).lower() != guid:
+            raise ValueError('Параметр «{}»: в проекте есть общий параметр с тем же именем и другим GUID; устраните неоднозначность.'.format(name))
+    def binding(document, parameter_id):
+        iterator = document.ParameterBindings.ForwardIterator()
+        while iterator.MoveNext():
+            if iterator.Key.Id == parameter_id:
+                current = iterator.Current
+                if current.Categories.Contains(document.Settings.Categories.get_Item(DB.BuiltInCategory.OST_Grids)):
+                    return current
+        return None
+    host_binding = binding(doc, shared.Id)
+    source_binding = binding(source, source_param.Id)
+    if host_binding is None or source_binding is None:
+        raise ValueError('Параметр «{}»: привяжите общий параметр к категории «Оси» в проекте и связи.'.format(name))
+    if isinstance(host_binding, DB.InstanceBinding) != isinstance(source_binding, DB.InstanceBinding):
+        raise ValueError('Параметр «{}»: тип привязки в проекте и связи различается; согласуйте привязку экземпляра или типа.'.format(name))
     cats = List[DB.ElementId]()
     cats.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
     if shared.Id not in DB.ParameterFilterUtilities.GetFilterableParametersInCommon(doc, cats):
@@ -318,9 +332,9 @@ def is_legacy(item, view):
 
 def equals_rule(pid, value):
     try:
-        return DB.ParameterFilterRuleFactory.CreateEqualsRule(pid, value, True)
-    except TypeError:
         return DB.ParameterFilterRuleFactory.CreateEqualsRule(pid, value)
+    except TypeError:
+        return DB.ParameterFilterRuleFactory.CreateEqualsRule(pid, value, False)
 
 
 def logical_or(filters):
@@ -329,13 +343,13 @@ def logical_or(filters):
 
 def positive(pid, values):
     filters = List[DB.ElementFilter]()
-    for value in model.normalized(values):
+    for value in model.rule_values(values):
         filters.Add(DB.ElementParameterFilter(equals_rule(pid, value)))
     return logical_or(filters)
 
 
 def negative(pid, values):
-    values = model.normalized(values)
+    values = model.rule_values(values)
     rules = List[DB.FilterRule]()
     for value in values:
         rules.Add(DB.FilterInverseRule(equals_rule(pid, value)))
@@ -348,22 +362,22 @@ def negative(pid, values):
     return logical_or(alternatives)
 
 
-def rule_fingerprint(rule):
+def rule_fingerprint(rule, fold_strings=True):
     if isinstance(rule, DB.FilterInverseRule):
-        return ('not', rule_fingerprint(rule.GetInnerRule()))
+        return ('not', rule_fingerprint(rule.GetInnerRule(), fold_strings))
     if isinstance(rule, DB.FilterStringRule) and isinstance(rule.GetEvaluator(), DB.FilterStringEquals):
-        return ('equals', id_number(rule.GetRuleParameter()), rule.RuleString.lower())
+        return ('equals', id_number(rule.GetRuleParameter()), (rule.RuleString.lower() if fold_strings else rule.RuleString))
     raise ValueError('Правила сохранённого фильтра изменены; снимите его с вида и создайте новый.')
 
 
-def filter_fingerprint(element_filter):
+def filter_fingerprint(element_filter, fold_strings=True):
     if isinstance(element_filter, DB.ElementParameterFilter):
         if element_filter.Inverted:
             raise ValueError('Правила сохранённого фильтра изменены.')
-        return ('and-rules', tuple(sorted(rule_fingerprint(rule) for rule in element_filter.GetRules())))
+        return ('and-rules', tuple(sorted(rule_fingerprint(rule, fold_strings) for rule in element_filter.GetRules())))
     if isinstance(element_filter, (DB.LogicalAndFilter, DB.LogicalOrFilter)):
         kind = 'and' if isinstance(element_filter, DB.LogicalAndFilter) else 'or'
-        return (kind, tuple(sorted(filter_fingerprint(child) for child in element_filter.GetFilters())))
+        return (kind, tuple(sorted(filter_fingerprint(child, fold_strings) for child in element_filter.GetFilters())))
     raise ValueError('Правила сохранённого фильтра изменены.')
 
 
@@ -395,6 +409,12 @@ def make_filter(view, request):
         slot = 'hide:' + column
     conditions = List[DB.ElementFilter]()
     conditions.Add(positive(scope_pid, scope_values))
+    linked = link.GetLinkDocument()
+    linked_grids = grids(linked)
+    from System import Guid
+    source_filter = positive(linked_grids[0].get_Parameter(Guid(scope_guid)).Id, scope_values)
+    linked_conditions = List[DB.ElementFilter]()
+    linked_conditions.Add(source_filter)
     signatures, name_values = [], []
     for column, values in sorted(selected.items()):
         if column not in model.COLUMNS or not isinstance(values, list) or (not highlight and not values):
@@ -413,10 +433,27 @@ def make_filter(view, request):
                for value in model.choices(rows, column)):
             raise ValueError('Значения отличаются только регистром; фильтры Revit не различают регистр.')
         conditions.Add(positive(pid, values) if highlight else negative(pid, values))
+        linked_pid = (DB.ElementId(DB.BuiltInParameter.DATUM_TEXT) if column == 'name'
+                      else linked_grids[0].get_Parameter(Guid(identity)).Id)
+        linked_conditions.Add(positive(linked_pid, values) if highlight else negative(linked_pid, values))
         signatures.append((identity, values))
         name_values.extend(values)
-    if highlight and not model.filter_rows(rows, selected):
+    def selected_match(row):
+        return all(not values or (row.get(column) or '').lower() in model.normalized(values)
+                   for column, values in selected.items())
+    expected = sum(1 for row in rows if selected_match(row) == highlight)
+    if highlight and not expected:
         raise ValueError('Нет осей, соответствующих выбранным значениям.')
+    linked_combined = linked_conditions[0] if len(linked_conditions) == 1 else DB.LogicalAndFilter(linked_conditions)
+    def count_matches(element_filter):
+        return (DB.FilteredElementCollector(linked).OfCategory(DB.BuiltInCategory.OST_Grids)
+                .WhereElementIsNotElementType().WherePasses(element_filter).GetElementCount())
+    source_count = count_matches(source_filter)
+    match_count = count_matches(linked_combined)
+    total = len(rows)
+    if source_count != total or match_count != expected:
+        raise ValueError('Проверка Revit в связи: «{}» = {}; область: {} из {}, условие: {} из {}, ожидалось {}. Фильтр не записан.'.format(
+            SCOPE_PARAMETER, ', '.join(scope_values), source_count, total, match_count, total, expected))
     combined = conditions[0] if len(conditions) == 1 else DB.LogicalAndFilter(conditions)
     cats = List[DB.ElementId]()
     cats.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
@@ -458,6 +495,8 @@ def make_filter(view, request):
         if existing is None:
             existing = DB.ParameterFilterElement.Create(doc, unique_name(model.friendly_name(slot, selected if highlight else name_values), items), cats, combined)
             write_metadata(existing, slot, signature)
+        elif filter_fingerprint(existing.GetElementFilter(), False) != filter_fingerprint(combined, False):
+            existing.SetElementFilter(combined)
         if existing.Id not in view.GetFilters():
             view.AddFilter(existing.Id)
         view.SetIsFilterEnabled(existing.Id, True)
@@ -476,6 +515,7 @@ def make_filter(view, request):
         raise
     if (temporary or will_enable) and not entry:
         owned_temporary_views.append({'doc': doc, 'view': view.UniqueId, 'owned': will_enable})
+    return 'Фильтр записан на вид. Условие Revit: {} из {} осей, область: {} из {}. Видимый результат связи не подтверждён.'.format(match_count, total, source_count, total)
 
 
 def remove_filters(view):
@@ -516,12 +556,13 @@ class RequestHandler(UI.IExternalEventHandler):
             if action == 'refresh':
                 active_view(app)
                 reply = {'data': collect(), 'message': 'Таблица обновлена.'}
-            elif action == 'apply':
-                make_filter(active_view(app), request)
-                reply = {'message': 'Фильтр применён к активному виду.'}
-            elif action == 'highlight':
-                make_filter(active_view(app), request)
-                reply = {'message': 'Цвет применён к выбранной связи.'}
+            elif action in ('apply', 'highlight'):
+                message = make_filter(active_view(app), request)
+                try:
+                    app.ActiveUIDocument.RefreshActiveView()
+                except Exception:
+                    pass
+                reply = {'message': message}
             elif action == 'restore':
                 restore_view(active_view(app))
                 reply = {'message': 'Временные свойства вида восстановлены.'}

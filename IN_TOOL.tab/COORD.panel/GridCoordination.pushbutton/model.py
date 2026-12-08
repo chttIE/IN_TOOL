@@ -33,6 +33,17 @@ def normalized(values):
     return sorted(set((value or '').lower() for value in values))
 
 
+def rule_values(values):
+    result, seen = [], set()
+    for value in values:
+        value = value or ''
+        key = value.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(value)
+    return result
+
+
 def signature(scope_guid, scope_values, conditions, hide):
     return json.dumps({'version': 1, 'category': 'grids', 'scope': [scope_guid.lower(), normalized(scope_values)],
                        'conditions': sorted([[key.lower(), normalized(values)] for key, values in conditions]),
