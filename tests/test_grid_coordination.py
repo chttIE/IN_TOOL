@@ -9,6 +9,10 @@ spec.loader.exec_module(model)
 
 
 class GridModelTests(unittest.TestCase):
+    def test_button_available_in_project_context(self):
+        bundle = path.with_name('bundle.yaml').read_text(encoding='utf-8')
+        self.assertIn('context: doc-project', bundle.splitlines())
+
     def test_default_preserves_instance_id(self):
         links = [{'id': '1', 'name': 'Structure'}, {'id': '2', 'name': 'BASE'}, {'id': '3', 'name': 'BASE'}]
         self.assertEqual(model.default_link(links), '2')
