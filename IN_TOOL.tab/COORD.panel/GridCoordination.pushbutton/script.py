@@ -4,8 +4,8 @@ from __future__ import unicode_literals
 __persistentengine__ = True
 
 import json
-import uuid
-from System.Collections.Generic import List
+import re
+from System.Collections.Generic import List, HashSet
 from pyrevit import DB, UI, script
 import model
 
@@ -119,7 +119,7 @@ def grid_parameter(grid, column):
 
 
 def collect():
-    links, data = [], {}
+    links, data, capabilities = [], {}, {}
     for link in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
         linked = link.GetLinkDocument()
         if linked is None:
@@ -135,8 +135,9 @@ def collect():
                 row[col] = text_value(grid_parameter(grid, col))
             rows.append(row)
         data[key] = rows
+        capabilities[key] = link_capabilities(link)
     links.sort(key=lambda x: (x['name'].lower(), x['id']))
-    return {'links': links, 'data': data, 'default': model.default_link(links),
+    return {'links': links, 'data': data, 'capabilities': capabilities, 'default': model.default_link(links),
             'view': current_view_info(__revit__)}
 
 
@@ -152,46 +153,218 @@ def active_view(app):
     return view
 
 
-def filter_name(view, col):
-    return 'IN_TOOL GridCoordination {} {}'.format(view.UniqueId, col)
+SCOPE_PARAMETER = 'OLP_ШифрМодели'
+SCHEMA_GUID = 'b1b8c2f4-38a3-4f4a-b835-95e191d27108'
 
 
-def find_owned(view, col):
-    name = filter_name(view, col)
-    for item in DB.FilteredElementCollector(doc).OfClass(DB.ParameterFilterElement):
-        if item.Name == name:
-            return item
-    return None
+def grids(document):
+    return list(DB.FilteredElementCollector(document).OfCategory(DB.BuiltInCategory.OST_Grids).WhereElementIsNotElementType())
+
+
+def parameter_for_grid(grid, column):
+    if column == 'scope':
+        matches = list(grid.GetParameters(SCOPE_PARAMETER))
+        if len(matches) != 1:
+            raise ValueError('На каждой оси связи должен быть один параметр «{}».'.format(SCOPE_PARAMETER))
+        return matches[0]
+    return grid_parameter(grid, column)
 
 
 def host_parameter(link, column):
-    linked = link.GetLinkDocument()
-    grids = list(DB.FilteredElementCollector(linked).OfCategory(DB.BuiltInCategory.OST_Grids).WhereElementIsNotElementType())
+    if column in ('id', 'workset'):
+        raise ValueError('ID и рабочий набор доступны только в таблице: фильтрация не поддерживается.')
     if column == 'name':
-        return DB.ElementId(DB.BuiltInParameter.DATUM_TEXT)
+        return DB.ElementId(DB.BuiltInParameter.DATUM_TEXT), 'builtin:DATUM_TEXT'
+    linked_grids = grids(link.GetLinkDocument())
+    if not linked_grids:
+        raise ValueError('В связи нет осей.')
     guids = set()
-    for grid in grids:
-        p = grid_parameter(grid, column)
-        if p is not None:
-            if not p.IsShared or p.StorageType != DB.StorageType.String:
-                raise ValueError('Параметр должен быть общим текстовым параметром на осях связи.')
-            guids.add(str(p.GUID))
+    for grid in linked_grids:
+        param = parameter_for_grid(grid, column)
+        if param is None or not param.IsShared or param.StorageType != DB.StorageType.String:
+            raise ValueError('Параметр должен быть общим текстовым на каждой оси связи.')
+        guids.add(str(param.GUID).lower())
     if len(guids) != 1:
         raise ValueError('Не найден единый GUID параметра на осях связи.')
     from System import Guid
-    shared = DB.SharedParameterElement.Lookup(doc, Guid(list(guids)[0]))
+    guid = list(guids)[0]
+    shared = DB.SharedParameterElement.Lookup(doc, Guid(guid))
     if shared is None:
         raise ValueError('Общий параметр отсутствует в проекте. Добавьте его с тем же GUID и привяжите к категории «Оси».')
     iterator = doc.ParameterBindings.ForwardIterator()
     bound = False
     while iterator.MoveNext():
         if iterator.Key.Id == shared.Id:
-            cats = iterator.Current.Categories
-            bound = cats.Contains(doc.Settings.Categories.get_Item(DB.BuiltInCategory.OST_Grids))
+            bound = iterator.Current.Categories.Contains(doc.Settings.Categories.get_Item(DB.BuiltInCategory.OST_Grids))
             break
     if not bound:
         raise ValueError('Привяжите общий параметр к категории «Оси» в проекте.')
-    return shared.Id
+    cats = List[DB.ElementId]()
+    cats.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
+    if shared.Id not in DB.ParameterFilterUtilities.GetFilterableParametersInCommon(doc, cats):
+        raise ValueError('Параметр не поддерживает фильтрацию осей в текущем проекте.')
+    return shared.Id, guid
+
+
+def scope_for_link(link):
+    linked = link.GetLinkDocument()
+    pid, guid = host_parameter(link, 'scope')
+    values = []
+    for grid in grids(linked):
+        value = text_value(parameter_for_grid(grid, 'scope'))
+        if not value or not value.strip():
+            raise ValueError('На каждой оси связи нужен непустой «{}».'.format(SCOPE_PARAMETER))
+        values.append(value)
+    wanted = set(model.normalized(values))
+    from System import Guid
+    def check_grid(grid):
+        param = grid.get_Parameter(Guid(guid))
+        return param is not None and (text_value(param) or '').lower() in wanted
+    if any(check_grid(grid) for grid in grids(doc)):
+        raise ValueError('Код связи совпадает с кодом оси основного проекта.')
+    seen = []
+    def visit(document):
+        for other in DB.FilteredElementCollector(document).OfClass(DB.RevitLinkInstance):
+            other_doc = other.GetLinkDocument()
+            if other_doc is None:
+                continue
+            if document.Equals(doc) and other.Id == link.Id:
+                continue
+            if other_doc.Equals(linked):
+                raise ValueError('Несколько экземпляров одной связи нельзя различить фильтром.')
+            if any(check_grid(grid) for grid in grids(other_doc)):
+                raise ValueError('Код выбранной связи совпадает с кодом оси другой связи.')
+            if not any(other_doc.Equals(item) for item in seen):
+                seen.append(other_doc)
+                visit(other_doc)
+    # Nested links in the selected document also participate in the view.
+    seen.append(doc)
+    visit(doc)
+    visit(linked)
+    return pid, guid, list(sorted(set(values)))
+
+
+def link_capabilities(link):
+    try:
+        _, _, values = scope_for_link(link)
+        scope = {'available': True, 'reason': '', 'parameter': SCOPE_PARAMETER, 'values': values}
+    except Exception as exc:
+        scope = {'available': False, 'reason': '{}'.format(exc), 'parameter': SCOPE_PARAMETER, 'values': []}
+    columns = {}
+    for column in model.COLUMNS:
+        try:
+            pid, _ = host_parameter(link, column)
+            cats = List[DB.ElementId]()
+            cats.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
+            if pid not in DB.ParameterFilterUtilities.GetFilterableParametersInCommon(doc, cats):
+                raise ValueError('Параметр не поддерживает фильтрацию осей.')
+            columns[column] = {'supported': True, 'reason': ''}
+        except Exception as exc:
+            columns[column] = {'supported': False, 'reason': '{}'.format(exc)}
+    return {'scope': scope, 'columns': columns}
+
+
+def metadata_schema(create=False):
+    from System import Guid, String
+    storage = DB.ExtensibleStorage
+    schema = storage.Schema.Lookup(Guid(SCHEMA_GUID))
+    if schema is None and create:
+        builder = storage.SchemaBuilder(Guid(SCHEMA_GUID))
+        builder.SetSchemaName('IN_TOOL_GridCoordination_v1')
+        builder.SetReadAccessLevel(storage.AccessLevel.Public)
+        builder.SetWriteAccessLevel(storage.AccessLevel.Public)
+        builder.AddSimpleField('Data', String)
+        schema = builder.Finish()
+    return schema
+
+
+def read_metadata(item):
+    schema = metadata_schema()
+    if schema is None:
+        return None
+    try:
+        from System import String
+        entity = item.GetEntity(schema)
+        if entity.IsValid():
+            value = json.loads(entity.Get[String](schema.GetField('Data')))
+            if value.get('owner') == 'IN_TOOL.GridCoordination' and value.get('version') == 1:
+                return value
+    except Exception:
+        pass
+    return None
+
+
+def write_metadata(item, slot, signature):
+    from System import String
+    schema = metadata_schema(True)
+    entity = DB.ExtensibleStorage.Entity(schema)
+    entity.Set[String](schema.GetField('Data'), json.dumps({'owner': 'IN_TOOL.GridCoordination', 'version': 1,
+                                                             'slot': slot, 'signature': signature}))
+    item.SetEntity(entity)
+
+
+def unique_name(base, items):
+    names = set(item.Name.lower() for item in items)
+    name, number = base, 2
+    while name.lower() in names:
+        name = '{} ({})'.format(base, number)
+        number += 1
+    return name
+
+
+def is_legacy(item, view):
+    return bool(re.match(r'^IN_TOOL GridCoordination [0-9a-fA-F-]+ (?:temp_[0-9a-fA-F]+_)?(?:building|floor|section|name|id|workset|highlight)$', item.Name))
+
+
+def equals_rule(pid, value):
+    try:
+        return DB.ParameterFilterRuleFactory.CreateEqualsRule(pid, value, True)
+    except TypeError:
+        return DB.ParameterFilterRuleFactory.CreateEqualsRule(pid, value)
+
+
+def logical_or(filters):
+    return filters[0] if len(filters) == 1 else DB.LogicalOrFilter(filters)
+
+
+def positive(pid, values):
+    filters = List[DB.ElementFilter]()
+    for value in model.normalized(values):
+        filters.Add(DB.ElementParameterFilter(equals_rule(pid, value)))
+    return logical_or(filters)
+
+
+def negative(pid, values):
+    values = model.normalized(values)
+    rules = List[DB.FilterRule]()
+    for value in values:
+        rules.Add(DB.FilterInverseRule(equals_rule(pid, value)))
+    different = DB.ElementParameterFilter(rules)
+    if '' in values:
+        return different
+    alternatives = List[DB.ElementFilter]()
+    alternatives.Add(DB.ElementParameterFilter(equals_rule(pid, '')))
+    alternatives.Add(different)
+    return logical_or(alternatives)
+
+
+def rule_fingerprint(rule):
+    if isinstance(rule, DB.FilterInverseRule):
+        return ('not', rule_fingerprint(rule.GetInnerRule()))
+    if isinstance(rule, DB.FilterStringRule) and isinstance(rule.GetEvaluator(), DB.FilterStringEquals):
+        return ('equals', id_number(rule.GetRuleParameter()), rule.RuleString.lower())
+    raise ValueError('Правила сохранённого фильтра изменены; снимите его с вида и создайте новый.')
+
+
+def filter_fingerprint(element_filter):
+    if isinstance(element_filter, DB.ElementParameterFilter):
+        if element_filter.Inverted:
+            raise ValueError('Правила сохранённого фильтра изменены.')
+        return ('and-rules', tuple(sorted(rule_fingerprint(rule) for rule in element_filter.GetRules())))
+    if isinstance(element_filter, (DB.LogicalAndFilter, DB.LogicalOrFilter)):
+        kind = 'and' if isinstance(element_filter, DB.LogicalAndFilter) else 'or'
+        return (kind, tuple(sorted(filter_fingerprint(child) for child in element_filter.GetFilters())))
+    raise ValueError('Правила сохранённого фильтра изменены.')
 
 
 def make_filter(view, request):
@@ -201,6 +374,10 @@ def make_filter(view, request):
     rows = snapshot['data'].get(link_id)
     if rows is None:
         raise ValueError('Выберите загруженную связь.')
+    link = doc.GetElement(DB.ElementId(int(link_id)))
+    if not isinstance(link, DB.RevitLinkInstance) or link.GetLinkDocument() is None:
+        raise ValueError('Связь больше не загружена.')
+    scope_pid, scope_guid, scope_values = scope_for_link(link)
     if highlight:
         selected = request.get('selected')
         color = request.get('color')
@@ -209,105 +386,82 @@ def make_filter(view, request):
             raise ValueError('Некорректный цвет.')
         if not isinstance(selected, dict):
             raise ValueError('Некорректный выбор значений.')
-        for column, values in selected.items():
-            if column not in model.COLUMNS or not isinstance(values, list):
-                raise ValueError('Некорректный выбор значений.')
-            if any(value not in model.choices(rows, column) for value in values):
-                raise ValueError('Данные изменились. Обновите таблицу и выберите значения снова.')
-        matched = model.filter_rows(rows, selected)
-        if not matched:
-            raise ValueError('Нет осей, соответствующих выбранным значениям.')
-        chosen = set(row['name'] for row in matched)
-        if any(row['name'].lower() in set(name.lower() for name in chosen) and row not in matched for row in rows):
-            raise ValueError('Оси с одинаковыми именами имеют разные значения. Фильтр по снимку имён неоднозначен.')
-        values, rule_column, col = list(chosen), 'name', 'highlight'
+        slot = 'highlight'
     else:
-        col = request.get('column')
-        if col not in model.COLUMNS:
+        column = request.get('column')
+        if column not in model.COLUMNS:
             raise ValueError('Неизвестный столбец.')
-        values = request.get('values')
-        if not isinstance(values, list) or not values:
-            raise ValueError('Выберите связь и хотя бы одно значение.')
-        if any(v not in model.choices(rows, col) for v in values):
+        selected = {column: request.get('values')}
+        slot = 'hide:' + column
+    conditions = List[DB.ElementFilter]()
+    conditions.Add(positive(scope_pid, scope_values))
+    signatures, name_values = [], []
+    for column, values in sorted(selected.items()):
+        if column not in model.COLUMNS or not isinstance(values, list) or (not highlight and not values):
+            raise ValueError('Некорректный выбор значений.')
+        if any(value not in model.choices(rows, column) for value in values):
             raise ValueError('Данные изменились. Обновите таблицу и выберите значения снова.')
-        snapshot_names = col in ('id', 'workset') or None in values
-        rule_column = 'name' if snapshot_names else col
-        if snapshot_names:
-            chosen = set(row['name'] for row in rows if row[col] in values)
-            if any(row['name'].lower() in set(name.lower() for name in chosen) and row[col] not in values for row in rows):
-                raise ValueError('Оси с одинаковыми именами имеют разные значения. Фильтр по снимку имён неоднозначен.')
-            values = list(chosen)
-        all_values = model.choices(rows, rule_column)
-        if any(other is not None and other not in values and any(other.lower() == value.lower() for value in values) for other in all_values):
+        if not values:
+            continue
+        pid, identity = host_parameter(link, column)
+        cats = List[DB.ElementId]()
+        cats.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
+        if pid not in DB.ParameterFilterUtilities.GetFilterableParametersInCommon(doc, cats):
+            raise ValueError('Параметр не поддерживает фильтрацию осей.')
+        chosen = set(model.normalized(values))
+        if any((value or '').lower() in chosen and value not in values and value not in (None, '')
+               for value in model.choices(rows, column)):
             raise ValueError('Значения отличаются только регистром; фильтры Revit не различают регистр.')
-    link = doc.GetElement(DB.ElementId(int(link_id)))
-    if not isinstance(link, DB.RevitLinkInstance) or link.GetLinkDocument() is None:
-        raise ValueError('Связь больше не загружена.')
-    pid = host_parameter(link, rule_column)
+        conditions.Add(positive(pid, values) if highlight else negative(pid, values))
+        signatures.append((identity, values))
+        name_values.extend(values)
+    if highlight and not model.filter_rows(rows, selected):
+        raise ValueError('Нет осей, соответствующих выбранным значениям.')
+    combined = conditions[0] if len(conditions) == 1 else DB.LogicalAndFilter(conditions)
     cats = List[DB.ElementId]()
     cats.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
-    if pid not in DB.ParameterFilterUtilities.GetFilterableParametersInCommon(doc, cats):
-        raise ValueError('Параметр не поддерживает фильтрацию осей в текущем проекте.')
-    rules = List[DB.FilterRule]()
-    conditions = List[DB.ElementFilter]()
-    for value in values:
+    category_set = HashSet[DB.ElementId]()
+    category_set.Add(DB.ElementId(DB.BuiltInCategory.OST_Grids))
+    if not DB.ParameterFilterElement.ElementFilterIsAcceptableForParameterFilterElement(doc, category_set, combined):
+        raise ValueError('Revit не поддерживает заданное сочетание условий фильтра.')
+    signature = model.signature(scope_guid, scope_values, signatures, not highlight)
+    items = list(DB.FilteredElementCollector(doc).OfClass(DB.ParameterFilterElement))
+    existing = None
+    for item in items:
+        if (read_metadata(item) or {}).get('signature') != signature:
+            continue
         try:
-            equal = DB.ParameterFilterRuleFactory.CreateEqualsRule(pid, value, True)
-        except TypeError:
-            equal = DB.ParameterFilterRuleFactory.CreateEqualsRule(pid, value)
-        if highlight:
-            conditions.Add(DB.ElementParameterFilter(equal))
-        else:
-            rules.Add(DB.FilterInverseRule(equal))
-    if highlight:
-        combined = conditions[0] if len(conditions) == 1 else DB.LogicalOrFilter(conditions)
-    else:
-        no_value = DB.ElementParameterFilter(DB.ParameterFilterRuleFactory.CreateHasNoValueParameterRule(pid))
-        different = DB.ElementParameterFilter(rules)
-        conditions.Add(no_value)
-        conditions.Add(different)
-        combined = different if '' in values else DB.LogicalOrFilter(conditions)
+            if (set(item.GetCategories()) == set(cats) and
+                    filter_fingerprint(item.GetElementFilter()) == filter_fingerprint(combined)):
+                existing = item
+                break
+        except Exception:
+            continue
+    attached = set(view.GetFilters())
+    replacements = [item for item in items if item.Id in attached and item != existing and
+                    (is_legacy(item, view) or (read_metadata(item) or {}).get('slot') in (slot, 'legacy'))]
     temporary = view.IsTemporaryViewPropertiesModeEnabled()
     entry = ownership(view)
     if entry and not temporary:
         owned_temporary_views.remove(entry)
         entry = None
     will_enable = needs_temporary(view)
-    period = entry
-    if temporary or will_enable:
-        if period is None:
-            period = {'doc': doc, 'view': view.UniqueId, 'token': uuid.uuid4().hex,
-                      'owned': will_enable}
-        key = 'temp_{}_{}'.format(period['token'], col)
-        baseline = find_owned(view, col)
-    else:
-        key = col
-        baseline = None
-    existing = find_owned(view, key)
-    if existing:
-        for other in DB.FilteredElementCollector(doc).OfClass(DB.View):
-            if other.Id != view.Id:
-                try:
-                    if existing.Id in other.GetFilters():
-                        raise ValueError('Фильтр используется другим видом. Удалите его с другого вида перед обновлением.')
-                except ValueError:
-                    raise
-                except Exception:
-                    pass
     trans = DB.Transaction(doc, 'IN_TOOL: координация осей')
     trans.Start()
     try:
         if will_enable:
-            if not view.CanEnableTemporaryViewPropertiesMode():
+            if not view.CanEnableTemporaryViewPropertiesMode() or not view.EnableTemporaryViewPropertiesMode(view.Id):
                 raise ValueError('Не удалось включить временные свойства вида.')
-            if not view.EnableTemporaryViewPropertiesMode(view.Id):
-                raise ValueError('Не удалось включить временные свойства вида.')
-        if baseline and baseline.Id in view.GetFilters():
-            view.RemoveFilter(baseline.Id)
-        if existing:
-            existing.SetElementFilter(combined)
-        else:
-            existing = DB.ParameterFilterElement.Create(doc, filter_name(view, key), cats, combined)
+        for item in replacements:
+            view.RemoveFilter(item.Id)
+            if is_legacy(item, view):
+                legacy_column = item.Name.rsplit('_', 1)[-1].rsplit(' ', 1)[-1]
+                legacy_label = {'building': 'Здание', 'floor': 'Этаж', 'section': 'Секция', 'name': 'Имя', 'highlight': 'Подсветка', 'id': 'ID', 'workset': 'Рабочий набор'}.get(legacy_column, 'Оси')
+                item.Name = unique_name('IN_TOOL Оси — {} — прежний фильтр'.format(legacy_label), items)
+                write_metadata(item, 'legacy', '')
+        if existing is None:
+            existing = DB.ParameterFilterElement.Create(doc, unique_name(model.friendly_name(slot, selected if highlight else name_values), items), cats, combined)
+            write_metadata(existing, slot, signature)
         if existing.Id not in view.GetFilters():
             view.AddFilter(existing.Id)
         view.SetIsFilterEnabled(existing.Id, True)
@@ -324,13 +478,13 @@ def make_filter(view, request):
         if trans.GetStatus() == DB.TransactionStatus.Started:
             trans.RollBack()
         raise
-    if period and not entry:
-        owned_temporary_views.append(period)
+    if (temporary or will_enable) and not entry:
+        owned_temporary_views.append({'doc': doc, 'view': view.UniqueId, 'owned': will_enable})
 
 
 def remove_filters(view):
-    ids = [f.Id for f in DB.FilteredElementCollector(doc).OfClass(DB.ParameterFilterElement)
-           if f.Name.startswith('IN_TOOL GridCoordination {} '.format(view.UniqueId)) and f.Id in view.GetFilters()]
+    ids = [item.Id for item in DB.FilteredElementCollector(doc).OfClass(DB.ParameterFilterElement)
+           if item.Id in view.GetFilters() and (is_legacy(item, view) or read_metadata(item))]
     if not ids:
         return
     trans = DB.Transaction(doc, 'IN_TOOL: убрать фильтры осей')
@@ -368,10 +522,10 @@ class RequestHandler(UI.IExternalEventHandler):
                 reply = {'data': collect(), 'message': 'Таблица обновлена.'}
             elif action == 'apply':
                 make_filter(active_view(app), request)
-                reply = {'message': 'Фильтр применён к активному виду. Для ID, рабочего набора и отсутствующих значений используется снимок имён осей; после изменения связи создайте фильтр заново.'}
+                reply = {'message': 'Фильтр применён к активному виду.'}
             elif action == 'highlight':
                 make_filter(active_view(app), request)
-                reply = {'message': 'Цвет применён по снимку имён осей. После изменения связи создайте фильтр заново.'}
+                reply = {'message': 'Цвет применён к выбранной связи.'}
             elif action == 'restore':
                 restore_view(active_view(app))
                 reply = {'message': 'Временные свойства вида восстановлены.'}

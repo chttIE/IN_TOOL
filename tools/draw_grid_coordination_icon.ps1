@@ -6,7 +6,7 @@ foreach ($variant in @('icon.png', 'icon.dark.png')) {
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $graphics.Clear([System.Drawing.Color]::Transparent)
-    $ink = if ($variant -eq 'icon.dark.png') { [System.Drawing.Color]::FromArgb(226, 232, 240) } else { [System.Drawing.Color]::FromArgb(51, 65, 85) }
+    $ink = if ($variant -eq 'icon.dark.png') { [System.Drawing.Color]::FromArgb(255, 180, 95) } else { [System.Drawing.Color]::FromArgb(177, 75, 12) }
     $axis = New-Object System.Drawing.Pen ($ink, 3.5)
     $axis.StartCap = $axis.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
     $orange = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(245, 130, 32))
