@@ -15,6 +15,10 @@ class ExtensionLayoutTests(unittest.TestCase):
             shutil.copytree(root / 'IN_TOOL.tab', installed / 'IN_TOOL.tab')
             self.assertFalse((root / 'IN_TOOL.extension').exists())
             self.assertEqual(json.loads((installed / 'extension.json').read_text(encoding='utf-8'))['name'], 'IN_TOOL')
+            service = installed / 'IN_TOOL.tab' / 'SERVICE.panel'
+            for name in ('bundle.yaml', 'Update.pushbutton/bundle.yaml', 'Update.pushbutton/script.py',
+                         'Update.pushbutton/updater.py', 'Update.pushbutton/icon.png', 'Update.pushbutton/icon.dark.png'):
+                self.assertTrue((service / name).is_file(), name)
             panel = installed / 'IN_TOOL.tab' / 'COORD.panel'
             for name in ('bundle.yaml', 'FillFloor.pushbutton/bundle.yaml',
                          'FillFloor.pushbutton/icon.png', 'FillFloor.pushbutton/script.py',
