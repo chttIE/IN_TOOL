@@ -24,7 +24,7 @@ class ExtensionLayoutTests(unittest.TestCase):
                          'FillFloor.pushbutton/icon.png', 'FillFloor.pushbutton/script.py',
                          'WhoDidThat.pushbutton/bundle.yaml', 'WhoDidThat.pushbutton/icon.png',
                          'WhoDidThat.pushbutton/icon.dark.png', 'WhoDidThat.pushbutton/script.py',
-                         'WhoDidThat.pushbutton/report.py', 'WhoDidThat.pushbutton/window.xaml',
+                         'WhoDidThat.pushbutton/report.py', 'WhoDidThat.pushbutton/inspector.html',
                          'GridCoordination.pushbutton/bundle.yaml', 'GridCoordination.pushbutton/icon.png',
                          'GridCoordination.pushbutton/icon.dark.png', 'GridCoordination.pushbutton/script.py',
                          'GridCoordination.pushbutton/model.py', 'GridCoordination.pushbutton/table.html'):

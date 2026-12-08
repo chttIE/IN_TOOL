@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
 from __future__ import unicode_literals
-
 __persistentengine__ = True
-
+import os
+import json
 import time
-from pyrevit import DB, UI, forms, HOST_APP
+from pyrevit import DB, UI, HOST_APP, script
 from pyrevit.coreutils import envvars
-from System.Windows.Media import BrushConverter
 import report
 
 REGISTRY_KEY = 'IN_TOOL_WhoDidThat_Inspector'
@@ -28,64 +27,74 @@ def selection(uiapp):
     return doc, ids, (doc, tuple(sorted(id_value(x) for x in ids)))
 
 
-def value_of(param, doc):
-    try:
-        value = param.AsValueString()
-    except Exception:
-        value = None
-    if value is not None:
-        return value
-    storage = param.StorageType
-    if storage == DB.StorageType.String:
-        return param.AsString() or '—'
-    if storage == DB.StorageType.Integer:
-        return str(param.AsInteger())
-    if storage == DB.StorageType.Double:
-        return str(param.AsDouble())
-    if storage == DB.StorageType.ElementId:
-        element_id = param.AsElementId()
-        number = id_value(element_id)
-        target = doc.GetElement(element_id) if number >= 0 else None
-        if target:
-            try:
-                return '{} (ID {})'.format(target.Name, number)
-            except Exception:
-                pass
-        return 'ID {}'.format(number)
-    return '—'
-
-
-def parameters(element, doc):
-    if not element:
-        return []
+def parameters(element, doc, scope):
     rows = []
-    try:
-        params = element.Parameters
-        for param in params:
+    if not element:
+        return rows
+    for index, param in enumerate(element.Parameters):
+        name = 'Параметр недоступен'
+        key = scope + ':error:' + str(index)
+        try:
+            name = param.Definition.Name
             try:
-                name = param.Definition.Name
+                guid = str(param.GUID) if param.IsShared else None
+            except Exception:
+                guid = None
+            key = scope + (':guid:' + guid if guid else ':id:' + str(id_value(param.Id)))
+            storage = str(param.StorageType)
+            row = {'key': key, 'name': name, 'readonly': bool(param.IsReadOnly),
+                   'storage': storage, 'state': 'value', 'token': '', 'value': ''}
+            if not param.HasValue:
+                row.update(state='unset', value='Не задано')
+            else:
+                kind = param.StorageType
+                if kind == DB.StorageType.String:
+                    raw = param.AsString()
+                    raw = '' if raw is None else raw
+                    token = raw
+                elif kind == DB.StorageType.Integer:
+                    token = str(param.AsInteger())
+                elif kind == DB.StorageType.Double:
+                    token = format(param.AsDouble(), '.17g')
+                elif kind == DB.StorageType.ElementId:
+                    eid = param.AsElementId()
+                    token = str(id_value(eid))
+                else:
+                    token = ''
+                row['token'] = report.text_type(token)
                 try:
-                    value = value_of(param, doc)
-                except Exception as exc:
-                    value = 'Не удалось прочитать: {}'.format(exc)
-                rows.append({'name': name, 'value': value, 'readonly': param.IsReadOnly})
-            except Exception as exc:
-                rows.append({'name': 'Параметр недоступен', 'value': report.text_type(exc), 'readonly': True})
-    except Exception as exc:
-        rows.append({'name': 'Параметры недоступны', 'value': report.text_type(exc), 'readonly': True})
-    return sorted(rows, key=lambda row: (row['name'].lower(), report.text_type(row['value']).lower()))
+                    formatted = param.AsValueString()
+                except Exception:
+                    formatted = None
+                if formatted is None:
+                    if kind == DB.StorageType.ElementId:
+                        formatted = 'ID ' + token
+                        try:
+                            target = doc.GetElement(eid) if id_value(eid) >= 0 else None
+                            if target:
+                                formatted = '{} (ID {})'.format(target.Name, token)
+                        except Exception:
+                            pass
+                    else:
+                        formatted = token
+                row['value'] = report.text_type(formatted)
+        except Exception as exc:
+            row = {'key': key, 'name': name, 'readonly': True, 'storage': '',
+                   'state': 'error', 'token': report.text_type(exc),
+                   'value': 'Ошибка: {}'.format(exc)}
+        rows.append(row)
+    return sorted(rows, key=lambda row: (row['name'].lower(), row['key']))
 
 
 def collect(doc, ids):
-    result = {'elements': []}
+    result = {'documentKey': str(id(doc)) if doc else '', 'elements': []}
     if not doc:
         result['message'] = 'Нет активного документа. Откройте документ и нажмите «Обновить».'
-        return result
-    if not ids:
-        result['message'] = 'Выберите элемент в модели и нажмите «Обновить».'
-        return result
+    elif not ids:
+        result['message'] = 'Выберите элементы в модели и нажмите «Обновить».'
     for element_id in ids:
-        item = {'id': id_value(element_id), 'name': 'Элемент', 'category': ''}
+        item = {'id': str(id_value(element_id)), 'name': 'Элемент', 'category': '',
+                'auth': {}, 'instance': [], 'type': []}
         try:
             element = doc.GetElement(element_id)
             if not element:
@@ -98,15 +107,18 @@ def collect(doc, ids):
                 item['category'] = element.Category.Name if element.Category else 'Без категории'
             except Exception:
                 item['category'] = 'Без категории'
-            item['instance'] = parameters(element, doc)
             try:
-                item['type'] = parameters(doc.GetElement(element.GetTypeId()), doc)
+                item['instance'] = parameters(element, doc, 'instance')
             except Exception as exc:
-                item['type'] = [{'name': 'Тип недоступен', 'value': report.text_type(exc), 'readonly': True}]
+                item['error'] = 'Параметры экземпляра недоступны: {}'.format(exc)
+            try:
+                item['type'] = parameters(doc.GetElement(element.GetTypeId()), doc, 'type')
+            except Exception as exc:
+                item['error'] = 'Параметры типа недоступны: {}'.format(exc)
             if doc.IsWorkshared:
                 try:
                     info = DB.WorksharingUtils.GetWorksharingTooltipInfo(doc, element_id)
-                    item['auth'] = {'creator': info.Creator, 'owner': info.Owner, 'last': info.LastChangedBy}
+                    item['auth'] = {'creator': info.Creator or '', 'owner': info.Owner or '', 'last': info.LastChangedBy or ''}
                 except Exception as exc:
                     item['auth_error'] = 'Авторство недоступно: {}'.format(exc)
             else:
@@ -117,128 +129,147 @@ def collect(doc, ids):
     return result
 
 
+def find_webview(node):
+    from System.Windows.Media import VisualTreeHelper
+    if node is None:
+        return None
+    if node.GetType().FullName == 'Microsoft.Web.WebView2.Wpf.WebView2':
+        return node
+    for index in range(VisualTreeHelper.GetChildrenCount(node)):
+        found = find_webview(VisualTreeHelper.GetChild(node, index))
+        if found is not None:
+            return found
+    return None
+
+
 class Handler(UI.IExternalEventHandler):
     def __init__(self, controller):
         self.controller = controller
 
     def Execute(self, uiapp):
-        controller = self.controller
-        if controller is None:
+        c = self.controller
+        if c is None:
             return
-        if not controller.active:
-            controller.cleanup()
+        if not c.active:
+            c.cleanup()
             return
-        controller.pending = False
+        c.pending = False
         try:
-            controller.update(uiapp)
+            c.update(uiapp)
         except Exception as exc:
-            controller.show_error('Ошибка обновления: {}'.format(exc))
+            c.show_error('Ошибка обновления: {}'.format(exc))
 
     def GetName(self):
         return 'IN_TOOL Inspector refresh and cleanup'
 
 
-class Inspector(forms.WPFWindow):
-    def __init__(self, controller):
-        forms.WPFWindow.__init__(self, 'window.xaml')
-        self.controller = controller
-        self.Refresh.Click += self.refresh_clicked
-        self.Pin.Checked += self.pin_changed
-        self.Pin.Unchecked += self.pin_changed
-        self.Closed += self.closed
-        self.Refresh.ToolTip = 'Получить данные текущего выделения'
-        self.Pin.ToolTip = 'Оставить окно поверх других окон'
-
-    def refresh_clicked(self, sender, args):
-        self.controller.request()
-
-    def pin_changed(self, sender, args):
-        self.Topmost = bool(self.Pin.IsChecked)
-
-    def closed(self, sender, args):
-        self.controller.close()
-
-
 class Controller(object):
+    host_kind = 'pyrevit-output-v1'
+
     def __init__(self, uiapp):
-        self.uiapp = uiapp
-        self.active = True
-        self.pending = False
-        self.subscribed = False
-        self.failed = False
-        self.last_check = 0
-        self.state = report.SelectionState()
-        self.handler = None
-        self.event = None
-        self.window = None
+        self.uiapp, self.active, self.pending = uiapp, True, False
+        self.subscribed, self.failed, self.bootstrapped = False, False, False
+        self.last_check, self.state = 0, report.SelectionState()
+        self.handler = self.event = self.window = self.output = self.browser = None
+        self.message_handler, self.closed_handler = self.on_message, self.closed
+        self.idling_handler = self.idling
         try:
             self.handler = Handler(self)
             self.event = UI.ExternalEvent.Create(self.handler)
-            self.window = Inspector(self)
-            self.uiapp.Idling += self.idling
+            self.output = script.get_output()
+            self.window = self.output.window
+            self.output.set_title('Кто это сделал?')
+            self.window.WaitReadyBrowser()
+            webview = find_webview(self.window.Content)
+            if webview is None or webview.CoreWebView2 is None:
+                raise RuntimeError('Требуется pyRevit 7 с браузером WebView2 в окне вывода.')
+            self.browser = webview.CoreWebView2
+            self.browser.WebMessageReceived += self.message_handler
+            self.window.Closed += self.closed_handler
+            style, body, self.javascript = report.template(os.path.join(os.path.dirname(__file__), 'inspector.html'))
+            self.output.add_style(style)
+            self.output.print_html(body)
+            self.uiapp.Idling += self.idling_handler
             self.subscribed = True
-            try:
-                self.update(uiapp)
-            except Exception as exc:
-                self.show_error('Ошибка обновления: {}'.format(exc))
         except Exception:
             self.active = False
+            window = self.window
             self.cleanup()
+            try:
+                if window is not None:
+                    window.Close()
+            except Exception:
+                pass
             raise
+
+    def send(self, payload):
+        if not self.active or not self.bootstrapped:
+            return
+        self.output.inject_script('window.inspectorReply({});'.format(report.json_for_html(payload)))
 
     def show_error(self, message):
         self.failed = True
-        self.window.Status.Text = message
-        self.window.Refresh.Content = '⚠ Обновить'
-        self.window.Refresh.Background = BrushConverter().ConvertFromString('#92400E')
+        try:
+            if not self.bootstrapped and self.active:
+                self.bootstrap({'documentKey': '', 'elements': [], 'message': message})
+            self.send({'status': message, 'error': True})
+        except Exception:
+            pass
+
+    def bootstrap(self, snapshot):
+        self.output.inject_script(self.javascript.replace('__DATA__', report.json_for_html(snapshot)))
+        self.bootstrapped = True
 
     def update(self, uiapp):
         doc, ids, signature = selection(uiapp)
         snapshot = collect(doc, ids)
-        self.window.AuthBrowser.NavigateToString(report.render_authorship(snapshot))
-        self.window.PropertiesBrowser.NavigateToString(report.render_properties(snapshot))
+        if not self.active:
+            return
+        if self.bootstrapped:
+            self.send({'data': snapshot, 'status': 'Данные обновлены · элементов: {}'.format(len(ids))})
+        else:
+            self.bootstrap(snapshot)
         self.state.recorded(signature)
         self.failed = False
-        self.window.Status.Text = 'Данные обновлены · элементов: {}'.format(len(ids))
-        self.window.Refresh.Content = 'Обновить'
-        self.window.Refresh.Background = BrushConverter().ConvertFromString('#167E77')
 
     def request(self):
-        if self.pending:
-            self.window.Status.Text = 'Обновление уже ожидает выполнения Revit.'
+        if not self.active or self.pending:
             return
         try:
             result = self.event.Raise()
             if str(result) in ('Accepted', 'Pending'):
                 self.pending = True
-                self.window.Status.Text = 'Ожидание обновления…'
+                self.send({'status': 'Ожидание обновления…'})
             else:
                 self.show_error('Не удалось запросить обновление: {}'.format(result))
         except Exception as exc:
             self.show_error('Не удалось запросить обновление: {}'.format(exc))
 
+    def on_message(self, sender, args):
+        if not self.active:
+            return
+        try:
+            data = json.loads(args.TryGetWebMessageAsString())
+            if isinstance(data, dict) and data == {'action': 'refresh'}:
+                self.request()
+        except Exception:
+            pass
+
     def idling(self, sender, args):
         if not self.active:
             self.cleanup()
             return
-        if self.failed:
+        if self.failed or self.pending or time.time() - self.last_check < 0.4:
             return
-        now = time.time()
-        if now - self.last_check < 0.4:
-            return
-        self.last_check = now
+        self.last_check = time.time()
         try:
             stale = self.state.stale(selection(self.uiapp)[2])
-            if stale:
-                self.window.Status.Text = 'Выделение или документ изменились · нажмите «Обновить»'
-                self.window.Refresh.Content = '⟳ Обновить'
-                self.window.Refresh.Background = BrushConverter().ConvertFromString('#92400E')
-            elif not self.pending:
-                self.window.Status.Text = 'Данные соответствуют текущему выделению'
-                self.window.Refresh.Content = 'Обновить'
-                self.window.Refresh.Background = BrushConverter().ConvertFromString('#167E77')
+            self.send({'status': 'Выделение или документ изменились · нажмите «Обновить»' if stale else 'Данные соответствуют текущему выделению', 'stale': stale})
         except Exception as exc:
-            self.window.Status.Text = 'Не удалось проверить выделение: {}'.format(exc)
+            self.show_error('Не удалось проверить выделение: {}'.format(exc))
+
+    def closed(self, sender, args):
+        self.close()
 
     def close(self):
         if not self.active:
@@ -247,44 +278,71 @@ class Controller(object):
         if envvars.get_pyrevit_env_var(REGISTRY_KEY) is self:
             envvars.set_pyrevit_env_var(REGISTRY_KEY, None)
         try:
+            self.browser.WebMessageReceived -= self.message_handler
+        except Exception:
+            pass
+        try:
+            self.window.Closed -= self.closed_handler
+        except Exception:
+            pass
+        try:
             self.event.Raise()
         except Exception:
-            pass  # Idling performs the same cleanup if the event cannot be raised.
+            pass
 
     def cleanup(self):
+        try:
+            if self.browser is not None:
+                self.browser.WebMessageReceived -= self.message_handler
+        except Exception:
+            pass
+        try:
+            if self.window is not None:
+                self.window.Closed -= self.closed_handler
+        except Exception:
+            pass
         if self.subscribed:
-            self.uiapp.Idling -= self.idling
+            try:
+                self.uiapp.Idling -= self.idling_handler
+            except Exception:
+                pass
             self.subscribed = False
         if self.handler is not None:
             self.handler.controller = None
             self.handler = None
         if self.event is not None:
-            event = self.event
-            self.event = None
-            event.Dispose()
-        if self.window is not None:
-            self.window.controller = None
-            self.window = None
+            event, self.event = self.event, None
+            try:
+                event.Dispose()
+            except Exception:
+                pass
+        self.window = self.browser = self.output = self.uiapp = None
         self.state.snapshot = None
-        self.uiapp = None
+        self.javascript = None
 
 
 def main():
     existing = envvars.get_pyrevit_env_var(REGISTRY_KEY)
-    if existing and existing.active:
-        existing.window.Show()
-        existing.window.Activate()
-        return
-    controller = Controller(HOST_APP.uiapp)
-    envvars.set_pyrevit_env_var(REGISTRY_KEY, controller)
+    if existing and getattr(existing, 'active', False):
+        if getattr(existing, 'host_kind', None) == Controller.host_kind:
+            existing.window.Show()
+            existing.window.Activate()
+            return
+        try:
+            existing.window.Close()
+        except Exception:
+            pass
+        try:
+            existing.close()
+        except Exception:
+            pass
     try:
-        controller.window.show(modal=False)
-    except Exception:
-        controller.active = False
-        if envvars.get_pyrevit_env_var(REGISTRY_KEY) is controller:
-            envvars.set_pyrevit_env_var(REGISTRY_KEY, None)
-        controller.cleanup()
-        raise
+        controller = Controller(HOST_APP.uiapp)
+        envvars.set_pyrevit_env_var(REGISTRY_KEY, controller)
+        controller.request()
+    except Exception as exc:
+        forms = __import__('pyrevit', fromlist=['forms']).forms
+        forms.alert('Не удалось открыть инспектор. Требуются pyRevit 7 и WebView2.\n{}'.format(exc), title='Кто это сделал?')
 
 
 main()

@@ -1,227 +1,183 @@
 import importlib.util
 import pathlib
-import unittest
 import types
+import unittest
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).parents[1]
-PATH = ROOT / 'IN_TOOL.tab/COORD.panel/WhoDidThat.pushbutton/report.py'
-spec = importlib.util.spec_from_file_location('who_report', PATH)
+PATH = ROOT / 'IN_TOOL.tab/COORD.panel/WhoDidThat.pushbutton'
+spec = importlib.util.spec_from_file_location('who_report', PATH / 'report.py')
 report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
+source = (PATH / 'script.py').read_text(encoding='utf-8-sig')
+source = source[source.index('def id_value'):source.rindex('\nmain()')]
+registry = {}
+ns = {'envvars': types.SimpleNamespace(get_pyrevit_env_var=registry.get, set_pyrevit_env_var=registry.__setitem__),
+      'REGISTRY_KEY': 'inspector', 'UI': types.SimpleNamespace(IExternalEventHandler=object),
+      'report': report, 'time': types.SimpleNamespace(time=lambda: 1), 'json': __import__('json')}
+exec(compile(source, str(PATH / 'script.py'), 'exec'), ns)
 
 
-class ContextTests(unittest.TestCase):
-    def test_available_in_projects_and_families_without_selection(self):
-        lines = (PATH.parent / 'bundle.yaml').read_text(encoding='utf-8').splitlines()
-        start = lines.index('context:')
-        self.assertEqual(lines[start:start + 4], ['context:', '  any:', '    - doc-project', '    - doc-family'])
+class InspectorTests(unittest.TestCase):
+    def test_json_is_script_safe(self):
+        value = '</script>&\u2028\u2029'
+        encoded = report.json_for_html({'value': value})
+        self.assertNotIn('<', encoded)
+        self.assertNotIn('&', encoded)
+        self.assertEqual(__import__('json').loads(encoded)['value'], value)
 
+    def test_raw_identity_states_and_large_ids(self):
+        st = types.SimpleNamespace(String='String', Integer='Integer', Double='Double', ElementId='ElementId')
+        ns['DB'] = types.SimpleNamespace(StorageType=st)
+        def parameter(pid, kind, value, has=True):
+            p = mock.Mock(Definition=types.SimpleNamespace(Name='Одинаковое'), Id=types.SimpleNamespace(Value=pid),
+                          IsShared=False, IsReadOnly=False, StorageType=kind, HasValue=has)
+            p.AsString.return_value = value
+            p.AsInteger.return_value = value
+            p.AsDouble.return_value = value
+            p.AsElementId.return_value = types.SimpleNamespace(Value=value)
+            p.AsValueString.return_value = 'одинаково'
+            return p
+        values = [parameter(-1, st.String, ''), parameter(-2, st.String, '', False),
+                  parameter(-3, st.Double, 1.0000000000000002), parameter(-4, st.ElementId, 9007199254740993)]
+        values.append(parameter(-5, st.Integer, 2))
+        values[-1].AsInteger.side_effect = ValueError('bad')
+        rows = ns['parameters'](types.SimpleNamespace(Parameters=values), mock.Mock(), 'instance')
+        byid = {r['key']: r for r in rows}
+        self.assertEqual(byid['instance:id:-1']['state'], 'value')
+        self.assertEqual(byid['instance:id:-1']['token'], '')
+        self.assertEqual(byid['instance:id:-2']['state'], 'unset')
+        self.assertEqual(byid['instance:id:-3']['token'], '1.0000000000000002')
+        self.assertEqual(byid['instance:id:-4']['token'], '9007199254740993')
+        self.assertEqual(byid['instance:id:-5']['state'], 'error')
+        self.assertEqual(ns['parameters'](types.SimpleNamespace(Parameters=values[:1]), mock.Mock(), 'type')[0]['key'], 'type:id:-1')
+        values[0].IsShared = True
+        values[0].GUID = 'guid-1'
+        self.assertEqual(ns['parameters'](types.SimpleNamespace(Parameters=values[:1]), mock.Mock(), 'type')[0]['key'], 'type:guid:guid-1')
 
-class ReportTests(unittest.TestCase):
-    def test_empty_and_unavailable(self):
-        self.assertIn('Выберите', report.render_properties({'elements': []}))
-        html = report.render_authorship({'elements': [{'name': 'Стена', 'id': 42, 'auth_error': 'Нет совместной работы'}]})
-        self.assertIn('Нет совместной работы', html)
-
-    def test_multiple_duplicates_and_escaping(self):
-        item = {'name': '<Стена & "дом">', 'id': 1, 'category': '<script>', 'instance': [
-            {'name': 'Размер', 'value': '<img src=x>', 'readonly': True},
-            {'name': 'Размер', 'value': 'два & три', 'readonly': False}], 'type': []}
-        html = report.render_properties({'elements': [item, {'id': 2, 'name': 'Ошибка', 'error': '<ошибка>'}]})
-        self.assertEqual(html.count('Размер'), 2)
-        self.assertIn('&lt;img src=x&gt;', html)
-        self.assertIn('&lt;script&gt;', html)
-        self.assertIn('&lt;ошибка&gt;', html)
-        self.assertIn('только чтение', html)
-        self.assertNotIn('<script>', html)
-        self.assertIn('ID 2', html)
-
-    def test_authorship_escapes_values(self):
-        html = report.render_authorship({'elements': [{'id': 1, 'name': 'Имя', 'auth': {'creator': '<Пётр>', 'owner': 'A&B', 'last': 'C'}}]})
-        self.assertIn('&lt;Пётр&gt;', html)
-        self.assertIn('A&amp;B', html)
-        self.assertIn('центральной модели', html)
-
-    def test_selection_snapshot_detects_document_and_pending_changes(self):
-        state = report.SelectionState()
-        first_doc, second_doc = object(), object()
-        state.recorded((first_doc, (1,)))
-        self.assertTrue(state.stale((second_doc, (1,))))
-        state.recorded((first_doc, (2,)))  # Selection at execution, not at request.
-        self.assertTrue(state.stale((first_doc, (3,))))
-        self.assertFalse(state.stale((first_doc, (2,))))
-
-
-class RuntimeTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        source = (PATH.parent / 'script.py').read_text(encoding='utf-8-sig')
-        source = source[source.index('def id_value'):source.rindex("\nmain()")]
-        cls.registry = {}
-        registry = cls.registry
-        envvars = types.SimpleNamespace(get_pyrevit_env_var=registry.get, set_pyrevit_env_var=registry.__setitem__)
-        namespace = {'envvars': envvars, 'REGISTRY_KEY': 'inspector', 'UI': types.SimpleNamespace(IExternalEventHandler=object),
-                     'forms': types.SimpleNamespace(WPFWindow=object),
-                     'report': report, 'sys': types.SimpleNamespace(),
-                     'time': types.SimpleNamespace(time=lambda: 1),
-                     'Brushes': types.SimpleNamespace(),
-                     'BrushConverter': lambda: types.SimpleNamespace(ConvertFromString=lambda color: color)}
-        exec(compile(source, str(PATH.parent / 'script.py'), 'exec'), namespace)
-        cls.ns = namespace
+    def test_element_id_falls_back_when_referenced_name_unavailable(self):
+        st = types.SimpleNamespace(String='String', Integer='Integer', Double='Double', ElementId='ElementId')
+        ns['DB'] = types.SimpleNamespace(StorageType=st)
+        param = mock.Mock(Definition=types.SimpleNamespace(Name='Ссылка'), Id=types.SimpleNamespace(Value=-1),
+                          IsShared=False, IsReadOnly=False, StorageType=st.ElementId, HasValue=True)
+        param.AsElementId.return_value = types.SimpleNamespace(Value=9007199254740993)
+        param.AsValueString.return_value = None
+        target = mock.Mock()
+        type(target).Name = mock.PropertyMock(side_effect=RuntimeError('name unavailable'))
+        doc = mock.Mock()
+        doc.GetElement.return_value = target
+        row = ns['parameters'](types.SimpleNamespace(Parameters=[param]), doc, 'instance')[0]
+        self.assertEqual(row['state'], 'value')
+        self.assertEqual(row['storage'], 'ElementId')
+        self.assertEqual(row['token'], '9007199254740993')
+        self.assertEqual(row['value'], 'ID 9007199254740993')
 
     def controller(self):
-        c = self.ns['Controller'].__new__(self.ns['Controller'])
-        c.active, c.pending, c.subscribed, c.last_check = True, False, True, 0
-        c.failed = False
-        c.handler = self.ns['Handler'](c)
-        c.state = report.SelectionState()
-        c.uiapp = types.SimpleNamespace(Idling=mock.MagicMock())
-        c.event = mock.Mock()
+        c = ns['Controller'].__new__(ns['Controller'])
+        c.active, c.pending, c.subscribed, c.failed, c.bootstrapped = True, False, False, False, True
+        c.last_check, c.state = 0, report.SelectionState()
+        c.event, c.output = mock.Mock(), mock.Mock()
         c.event.Raise.return_value = 'Accepted'
-        c.window = types.SimpleNamespace(Status=types.SimpleNamespace(Text=''),
-                                         Refresh=types.SimpleNamespace(Content='', Foreground='', Background=''))
+        c.handler = ns['Handler'](c)
+        c.browser = c.window = None
+        c.uiapp = object()
+        c.message_handler, c.closed_handler, c.idling_handler = c.on_message, c.closed, c.idling
         return c
 
-    def test_pending_refresh_uses_execution_selection_then_detects_later_change(self):
+    def test_current_selection_pending_and_late_cleanup(self):
         c = self.controller()
         doc = object()
-        self.ns['selection'] = lambda uiapp: (doc, [], (doc, (2,)))
-        self.ns['collect'] = lambda doc, ids: {'elements': []}
-        c.window.AuthBrowser = mock.Mock()
-        c.window.PropertiesBrowser = mock.Mock()
+        ns['selection'] = lambda app: (doc, [], (doc, (2,)))
+        original_collect = ns['collect']
+        self.addCleanup(lambda: ns.__setitem__('collect', original_collect))
+        ns['collect'] = lambda doc, ids: {'elements': []}
         c.state.recorded((doc, (1,)))
-        c.request()
-        self.assertTrue(c.pending)
-        self.ns['Handler'](c).Execute(c.uiapp)
-        self.assertFalse(c.pending)
+        c.request(); c.request()
+        self.assertEqual(c.event.Raise.call_count, 1)
+        c.handler.Execute(c.uiapp)
         self.assertFalse(c.state.stale((doc, (2,))))
-        self.ns['selection'] = lambda uiapp: (doc, [], (doc, (3,)))
-        c.idling(None, None)
-        self.assertIn('Обновить', c.window.Status.Text)
-        self.assertEqual(c.window.Refresh.Background, '#92400E')
-
-    def test_close_cleans_subscription_once_without_touching_window(self):
-        c = self.controller()
-        c.pending = True
-        event, handler, window, uiapp = c.event, c.handler, c.window, c.uiapp
-        c.state.recorded((object(), (1,)))
+        self.assertTrue(c.state.stale((doc, (3,))))
+        event, handler, app = c.event, c.handler, c.uiapp
         c.close()
-        self.assertFalse(c.active)
-        handler.Execute(uiapp)
-        self.assertFalse(c.subscribed)
+        registry['inspector'] = object()
+        replacement = registry['inspector']
+        handler.Execute(app)
+        self.assertIs(registry['inspector'], replacement)
         event.Dispose.assert_called_once()
-        self.assertEqual(window.Status.Text, '')
-        self.assertIsNone(c.window)
-        self.assertIsNone(c.uiapp)
-        self.assertIsNone(c.state.snapshot)
-        self.assertIsNone(handler.controller)
-        c.cleanup()
-        handler.Execute(uiapp)
-        event.Dispose.assert_called_once()
+        c.cleanup(); event.Dispose.assert_called_once()
+        registry.clear()
 
-    def test_rejected_raise_reports_failure(self):
+    def test_rejects_bad_messages_and_denied_raise(self):
         c = self.controller()
+        for message in ('null', '[]', '{', '{"action":"other"}'):
+            c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: message))
+        c.event.Raise.assert_not_called()
         c.event.Raise.return_value = 'Denied'
-        c.request()
-        self.assertFalse(c.pending)
-        self.assertIn('Denied', c.window.Status.Text)
+        c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: '{"action":"refresh"}'))
+        self.assertTrue(c.failed)
+        self.assertIn('Denied', c.output.inject_script.call_args[0][0])
 
-
-    def test_initial_update_error_keeps_window_usable(self):
-        event = mock.Mock()
-        self.ns['UI'].ExternalEvent = types.SimpleNamespace(Create=lambda handler: event)
-        uiapp = types.SimpleNamespace(Idling=mock.MagicMock())
-        window = types.SimpleNamespace(Status=types.SimpleNamespace(Text=''),
-                                       Refresh=types.SimpleNamespace(Content='', Background=''))
-        self.ns['Inspector'] = lambda controller: window
-        with mock.patch.object(self.ns['Controller'], 'update', side_effect=ValueError('bad')):
-            c = self.ns['Controller'](uiapp)
-        self.assertTrue(c.active)
-        self.assertTrue(c.subscribed)
-        self.assertIn('bad', window.Status.Text)
-        c.cleanup()
-        event.Dispose.assert_called_once()
-
-    def test_refresh_error_survives_idling_until_success(self):
+    def test_wire_message(self):
+        import os
+        message = os.environ.get('WHO_WIRE_MESSAGE', '{"action":"refresh"}')
         c = self.controller()
-        c.state.recorded((None, ()))
-        c.update = mock.Mock(side_effect=ValueError('failure'))
-        self.ns['Handler'](c).Execute(c.uiapp)
-        message = c.window.Status.Text
-        self.assertIn('failure', message)
-        self.assertEqual(c.window.Refresh.Background, '#92400E')
+        c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: message))
+        c.event.Raise.assert_called_once()
+        c.pending = False
+        c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: '{"action":"refresh","extra":1}'))
+        c.event.Raise.assert_called_once()
+
+    def test_error_survives_idling(self):
+        c = self.controller()
+        c.show_error('failure')
+        count = c.output.inject_script.call_count
         c.idling(None, None)
-        self.assertEqual(c.window.Status.Text, message)
-        del c.update
-        self.ns['selection'] = lambda uiapp: (None, [], (None, ()))
-        self.ns['collect'] = lambda doc, ids: {'elements': []}
-        c.window.AuthBrowser = mock.Mock()
-        c.window.PropertiesBrowser = mock.Mock()
-        c.update(c.uiapp)
-        self.assertFalse(c.failed)
+        self.assertEqual(c.output.inject_script.call_count, count)
 
-
-
-    def test_engines_share_singleton_and_old_close_preserves_reopened_window(self):
-        first = self.controller()
-        first.window.Show = mock.Mock()
-        first.window.Activate = mock.Mock()
-        self.registry['inspector'] = first
-        second_engine = dict(self.ns)
-        second_engine['sys'] = types.SimpleNamespace()
-        second_engine['HOST_APP'] = types.SimpleNamespace(uiapp=object())
-        second_engine['Controller'] = mock.Mock(side_effect=AssertionError('duplicate window'))
-        exec(compile('def launch():\n' + '\n'.join('    ' + line for line in
-             (PATH.parent / 'script.py').read_text(encoding='utf-8').split('def main():\n', 1)[1].rsplit('\nmain()', 1)[0].splitlines()), '<second engine>', 'exec'), second_engine)
-        second_engine['launch']()
-        first.window.Show.assert_called_once()
-        first.window.Activate.assert_called_once()
-        second_engine['Controller'].assert_not_called()
-        first.close()
-        replacement = self.controller()
-        self.registry['inspector'] = replacement
-        old_handler, old_uiapp = first.handler, first.uiapp
-        old_handler.Execute(old_uiapp)
-        self.assertIs(self.registry['inspector'], replacement)
-        self.registry.clear()
-
-    def test_show_failure_releases_singleton_and_resources(self):
+    def test_singleton_reuses_native_and_retires_legacy(self):
         c = self.controller()
-        c.window.show = mock.Mock(side_effect=RuntimeError('show failed'))
-        event = c.event
-        self.ns['HOST_APP'] = types.SimpleNamespace(uiapp=c.uiapp)
-        controller_type = self.ns['Controller']
-        self.ns['Controller'] = lambda uiapp: c
+        c.window = mock.Mock()
+        registry['inspector'] = c
+        ns['HOST_APP'] = types.SimpleNamespace(uiapp=object())
+        original = ns['Controller']
+        try:
+            ns['main']()
+            c.window.Show.assert_called_once()
+            c.window.Activate.assert_called_once()
+            legacy = types.SimpleNamespace(active=True, window=mock.Mock(), close=mock.Mock())
+            registry['inspector'] = legacy
+            replacement = self.controller()
+            replacement.request = mock.Mock()
+            class Factory:
+                host_kind = 'pyrevit-output-v1'
+                def __new__(cls, uiapp):
+                    return replacement
+            ns['Controller'] = Factory
+            ns['main']()
+            legacy.window.Close.assert_called_once()
+            legacy.close.assert_called_once()
+            self.assertIs(registry['inspector'], replacement)
+            replacement.request.assert_called_once()
+        finally:
+            ns['Controller'] = original
+            registry.clear()
+
+    def test_startup_failure_disposes_external_event(self):
+        event = mock.Mock()
+        old_ui = ns['UI']
+        ns['UI'] = types.SimpleNamespace(IExternalEventHandler=object,
+                                         ExternalEvent=types.SimpleNamespace(Create=lambda handler: event))
+        ns['script'] = types.SimpleNamespace(get_output=mock.Mock(side_effect=RuntimeError('host')))
         try:
             with self.assertRaises(RuntimeError):
-                self.ns['main']()
+                ns['Controller'](object())
+            event.Dispose.assert_called_once()
         finally:
-            self.ns['Controller'] = controller_type
-        self.assertIsNone(self.registry.get('inspector'))
-        self.assertIsNone(c.window)
-        self.assertFalse(c.subscribed)
-        event.Dispose.assert_called_once()
+            ns['UI'] = old_ui
 
-    def test_collector_formatted_and_fallback_values_and_errors(self):
-        storage = types.SimpleNamespace(String=1, Integer=2, Double=3, ElementId=4)
-        self.ns['DB'] = types.SimpleNamespace(StorageType=storage)
-        def param(name, kind, formatted, raw, readonly=False):
-            p = mock.Mock(Definition=types.SimpleNamespace(Name=name), StorageType=kind, IsReadOnly=readonly)
-            p.AsValueString.return_value = formatted
-            p.AsInteger.return_value = raw
-            p.AsDouble.return_value = raw
-            return p
-        formatted = param('Размер', storage.Double, '12,5 мм', 12.5)
-        zero = param('Размер', storage.Integer, None, 0)
-        failing = param('Ошибка', storage.Integer, None, 0)
-        failing.AsValueString.side_effect = ValueError('нет формата')
-        failing.AsInteger.side_effect = ValueError('ошибка чтения')
-        rows = self.ns['parameters'](types.SimpleNamespace(Parameters=[formatted, zero, failing]), object())
-        self.assertEqual([x['name'] for x in rows].count('Размер'), 2)
-        self.assertIn('12,5 мм', [x['value'] for x in rows])
-        self.assertIn('0', [x['value'] for x in rows])
-        self.assertIn('ошибка чтения', rows[0]['value'])
+    def test_no_document_and_empty_selection(self):
+        self.assertIn('Нет активного', ns['collect'](None, [])['message'])
+        self.assertIn('Выберите', ns['collect'](object(), [])['message'])
 
 
 if __name__ == '__main__':
