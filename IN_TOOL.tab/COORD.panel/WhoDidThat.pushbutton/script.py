@@ -153,7 +153,10 @@ class Handler(UI.IExternalEventHandler):
         if not c.active:
             c.cleanup()
             return
-        c.pending = False
+        auto_only = c.pending_auto
+        c.pending = c.pending_auto = False
+        if auto_only and not c.auto_refresh:
+            return
         try:
             c.update(uiapp)
         except Exception as exc:
@@ -164,12 +167,14 @@ class Handler(UI.IExternalEventHandler):
 
 
 class Controller(object):
-    host_kind = 'pyrevit-output-v1'
+    host_kind = 'pyrevit-output-v2'
 
     def __init__(self, uiapp):
         self.uiapp, self.active, self.pending = uiapp, True, False
         self.subscribed, self.failed, self.bootstrapped = False, False, False
         self.last_check, self.state = 0, report.SelectionState()
+        self.auto_refresh, self.pending_auto, self.attempted_signature = False, False, None
+        self.force_auto = False
         self.handler = self.event = self.window = self.output = self.browser = None
         self.message_handler, self.closed_handler = self.on_message, self.closed
         self.idling_handler = self.idling
@@ -222,6 +227,8 @@ class Controller(object):
 
     def update(self, uiapp):
         doc, ids, signature = selection(uiapp)
+        self.attempted_signature = signature
+        self.force_auto = False
         snapshot = collect(doc, ids)
         if not self.active:
             return
@@ -232,13 +239,18 @@ class Controller(object):
         self.state.recorded(signature)
         self.failed = False
 
-    def request(self):
-        if not self.active or self.pending:
+    def request(self, auto=False):
+        if not self.active:
+            return
+        if self.pending:
+            if not auto:
+                self.pending_auto = False
             return
         try:
             result = self.event.Raise()
             if str(result) in ('Accepted', 'Pending'):
                 self.pending = True
+                self.pending_auto = auto
                 self.send({'status': 'Ожидание обновления…'})
             else:
                 self.show_error('Не удалось запросить обновление: {}'.format(result))
@@ -252,6 +264,13 @@ class Controller(object):
             data = json.loads(args.TryGetWebMessageAsString())
             if isinstance(data, dict) and data == {'action': 'refresh'}:
                 self.request()
+            elif (isinstance(data, dict) and set(data) == set(('action', 'enabled'))
+                  and data['action'] == 'auto_refresh' and type(data['enabled']) is bool):
+                self.auto_refresh = data['enabled']
+                self.send({'auto_refresh': self.auto_refresh})
+                self.force_auto = self.auto_refresh
+                if self.auto_refresh:
+                    self.last_check = 0
         except Exception:
             pass
 
@@ -259,14 +278,24 @@ class Controller(object):
         if not self.active:
             self.cleanup()
             return
-        if self.failed or self.pending or time.time() - self.last_check < 0.4:
+        if (self.failed and not self.auto_refresh) or self.pending or time.time() - self.last_check < 0.4:
             return
         self.last_check = time.time()
         try:
-            stale = self.state.stale(selection(self.uiapp)[2])
+            signature = selection(self.uiapp)[2]
+            stale = self.state.stale(signature)
+            if self.auto_refresh and (stale or self.force_auto):
+                if self.force_auto or signature != self.attempted_signature:
+                    self.force_auto = False
+                    self.attempted_signature = signature
+                    self.request(auto=True)
+                return
+            if self.failed:
+                return
             self.send({'status': 'Выделение или документ изменились · нажмите «Обновить»' if stale else 'Данные соответствуют текущему выделению', 'stale': stale})
         except Exception as exc:
-            self.show_error('Не удалось проверить выделение: {}'.format(exc))
+            if not self.failed:
+                self.show_error('Не удалось проверить выделение: {}'.format(exc))
 
     def closed(self, sender, args):
         self.close()
@@ -275,6 +304,8 @@ class Controller(object):
         if not self.active:
             return
         self.active = False
+        self.attempted_signature = None
+        self.state.snapshot = None
         if envvars.get_pyrevit_env_var(REGISTRY_KEY) is self:
             envvars.set_pyrevit_env_var(REGISTRY_KEY, None)
         try:
@@ -318,6 +349,8 @@ class Controller(object):
                 pass
         self.window = self.browser = self.output = self.uiapp = None
         self.state.snapshot = None
+        self.attempted_signature = None
+        self.pending_auto = self.auto_refresh = self.force_auto = False
         self.javascript = None
 
 

@@ -32,6 +32,8 @@ class Output(object):
 c = namespace['Controller'].__new__(namespace['Controller'])
 c.active, c.pending, c.failed, c.bootstrapped = True, False, False, False
 c.last_check, c.state, c.output = 0, report.SelectionState(), Output()
+c.auto_refresh, c.pending_auto, c.attempted_signature = False, False, None
+c.force_auto = False
 c.uiapp = object()
 c.javascript = report.template(os.path.join(path, 'inspector.html'))[2]
 model_text = System.String.Concat('Дверь · ', 'café')

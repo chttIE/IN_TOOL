@@ -77,6 +77,8 @@ class InspectorTests(unittest.TestCase):
         c = ns['Controller'].__new__(ns['Controller'])
         c.active, c.pending, c.subscribed, c.failed, c.bootstrapped = True, False, False, False, True
         c.last_check, c.state = 0, report.SelectionState()
+        c.auto_refresh, c.pending_auto, c.attempted_signature = False, False, None
+        c.force_auto = False
         c.event, c.output = mock.Mock(), mock.Mock()
         c.event.Raise.return_value = 'Accepted'
         c.handler = ns['Handler'](c)
@@ -127,6 +129,65 @@ class InspectorTests(unittest.TestCase):
         c.pending = False
         c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: '{"action":"refresh","extra":1}'))
         c.event.Raise.assert_called_once()
+
+    def test_auto_wire_message(self):
+        import os
+        message = os.environ.get('WHO_AUTO_WIRE_MESSAGE', '{"action":"auto_refresh","enabled":true}')
+        c = self.controller()
+        c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: message))
+        self.assertTrue(c.auto_refresh)
+        self.assertTrue(c.force_auto)
+        c.event.Raise.assert_not_called()
+
+    def test_auto_refresh_coalescing_failure_and_disable(self):
+        c = self.controller()
+        doc = object()
+        current = [1]
+        old_selection, old_collect = ns['selection'], ns['collect']
+        self.addCleanup(lambda: ns.update(selection=old_selection, collect=old_collect))
+        ns['selection'] = lambda app: (doc, current[:], (doc, tuple(current)))
+        ns['collect'] = lambda doc, ids: {'elements': ids[:]}
+        c.state.recorded((doc, (1,)))
+        def message(value):
+            c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: value))
+        for invalid in ('{"action":"auto_refresh","enabled":1}', '{"action":"auto_refresh","enabled":true,"extra":1}'):
+            message(invalid)
+        self.assertFalse(c.auto_refresh)
+        message('{"action":"auto_refresh","enabled":true}')
+        c.idling(None, None)
+        self.assertTrue(c.pending_auto)
+        current[:] = [2]
+        c.idling(None, None)
+        c.handler.Execute(c.uiapp)
+        self.assertFalse(c.state.stale((doc, (2,))))
+        c.last_check = 0
+        c.idling(None, None)
+        self.assertEqual(c.event.Raise.call_count, 1)
+        current[:] = [3]
+        c.last_check = 0
+        c.idling(None, None)
+        self.assertEqual(c.event.Raise.call_count, 2)
+        ns['collect'] = mock.Mock(side_effect=ValueError('bad'))
+        c.handler.Execute(c.uiapp)
+        c.last_check = 0
+        c.idling(None, None)
+        self.assertEqual(c.event.Raise.call_count, 2)
+        current[:] = [4]
+        c.last_check = 0
+        c.idling(None, None)
+        self.assertEqual(c.event.Raise.call_count, 3)
+        message('{"action":"auto_refresh","enabled":false}')
+        c.handler.Execute(c.uiapp)
+        self.assertEqual(ns['collect'].call_count, 1)
+        message('{"action":"auto_refresh","enabled":true}')
+        c.idling(None, None)
+        message('{"action":"refresh"}')
+        message('{"action":"auto_refresh","enabled":false}')
+        c.handler.Execute(c.uiapp)
+        self.assertEqual(ns['collect'].call_count, 2)
+        c.close()
+        self.assertIsNone(c.attempted_signature)
+        self.assertIsNone(c.state.snapshot)
 
     def test_error_survives_idling(self):
         c = self.controller()
