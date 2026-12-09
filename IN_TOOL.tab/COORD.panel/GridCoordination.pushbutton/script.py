@@ -7,6 +7,7 @@ import json
 import re
 from System.Collections.Generic import List
 from pyrevit import DB, UI, script
+from pyrevit.coreutils import envvars
 import model
 
 try:
@@ -14,11 +15,16 @@ try:
 except NameError:
     string_types = (str,)
 
-new_output = script.get_output()
-new_output.close_others()
-output = new_output
+REGISTRY_KEY = 'IN_TOOL_GridCoordination_Window'
+existing_window = envvars.get_pyrevit_env_var(REGISTRY_KEY)
+if existing_window:
+    existing_window.window.Activate()
+    script.exit()
+
+output = script.get_output()
 uidoc = __revit__.ActiveUIDocument
 doc = uidoc.Document
+session_added, session_created, protected_ids, view_baselines = {}, {}, set(), {}
 # shortcut: unseen manual off/on cannot be distinguished; use event tracking if exact period detection is needed.
 try:
     owned_temporary_views
@@ -118,8 +124,31 @@ def grid_parameter(grid, column):
     return None
 
 
+def curve_geometry(grid, transform=None):
+    try:
+        curve = grid.Curve
+        if transform is not None:
+            curve = curve.CreateTransformed(transform)
+        if isinstance(curve, DB.Line):
+            direction = curve.Direction
+            length = (direction.X ** 2 + direction.Y ** 2) ** 0.5
+            if length < 1e-12:
+                return None
+            point = curve.GetEndPoint(0)
+            return ('line', direction.X / length, direction.Y / length, point.X, point.Y)
+        if isinstance(curve, DB.Arc):
+            normal = curve.Normal
+            if (normal.X ** 2 + normal.Y ** 2) ** 0.5 > 0.000001:
+                return None
+            return ('arc', curve.Center.X, curve.Center.Y, curve.Radius)
+    except Exception:
+        pass
+    return None
+
+
 def collect():
     links, data, capabilities = [], {}, {}
+    hosts = [{'name': grid.Name, 'id': str(id_number(grid.Id)), 'geometry': curve_geometry(grid)} for grid in grids(doc)]
     for link in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
         linked = link.GetLinkDocument()
         if linked is None:
@@ -127,10 +156,16 @@ def collect():
         key = str(id_number(link.Id))
         links.append({'id': key, 'name': link.Name})
         rows = []
+        try:
+            transform = link.GetTotalTransform()
+        except Exception:
+            transform = None
         for grid in DB.FilteredElementCollector(linked).OfCategory(DB.BuiltInCategory.OST_Grids).WhereElementIsNotElementType():
             workset = linked.GetWorksetTable().GetWorkset(grid.WorksetId)
             row = {'workset': workset.Name if workset else None, 'name': grid.Name,
                    'id': str(id_number(grid.Id))}
+            row['comparison'], row['comparison_detail'] = model.compare_grid(
+                row['name'], curve_geometry(grid, transform) if transform is not None else None, hosts)
             for col in model.PARAMETERS:
                 row[col] = text_value(grid_parameter(grid, col))
             rows.append(row)
@@ -171,6 +206,8 @@ def parameter_for_grid(grid, column):
 
 
 def host_parameter(link, column):
+    if column == 'comparison':
+        raise ValueError('Сравнение с моделью доступно только в таблице: фильтрация вида не поддерживается.')
     if column in ('id', 'workset'):
         raise ValueError('ID и рабочий набор доступны только в таблице: фильтрация не поддерживается.')
     if column == 'name':
@@ -471,6 +508,11 @@ def make_filter(view, request):
         except Exception:
             continue
     attached = set(view.GetFilters())
+    numbers = set(id_number(item) for item in attached)
+    if view.UniqueId not in view_baselines:
+        view_baselines[view.UniqueId] = set(numbers)
+        protected_ids.update(numbers)
+    created = existing is None
     replacements = [item for item in items if item.Id in attached and item != existing and
                     (is_legacy(item, view) or (read_metadata(item) or {}).get('slot') in (slot, 'legacy'))]
     temporary = view.IsTemporaryViewPropertiesModeEnabled()
@@ -479,6 +521,8 @@ def make_filter(view, request):
         owned_temporary_views.remove(entry)
         entry = None
     will_enable = needs_temporary(view)
+    if will_enable:
+        protected_ids.update(numbers)
     trans = DB.Transaction(doc, 'IN_TOOL: координация осей')
     trans.Start()
     try:
@@ -513,6 +557,10 @@ def make_filter(view, request):
         if trans.GetStatus() == DB.TransactionStatus.Started:
             trans.RollBack()
         raise
+    if created:
+        session_created[id_number(existing.Id)] = {'slot': slot, 'signature': signature}
+    if existing.Id not in attached and id_number(existing.Id) not in view_baselines[view.UniqueId]:
+        session_added.setdefault(view.UniqueId, set()).add(id_number(existing.Id))
     if (temporary or will_enable) and not entry:
         owned_temporary_views.append({'doc': doc, 'view': view.UniqueId, 'owned': will_enable})
     return 'Фильтр записан на вид. Условие Revit: {} из {} осей, область: {} из {}. Видимый результат связи не подтверждён.'.format(match_count, total, source_count, total)
@@ -535,13 +583,89 @@ def remove_filters(view):
             trans.RollBack()
         raise
 
+def cleanup_session(app):
+    if not session_added and not session_created:
+        return
+    if not doc.IsValidObject:
+        return
+    active = app.ActiveUIDocument
+    if not active or not active.Document.Equals(doc):
+        raise ValueError('Вернитесь в исходный документ проекта, чтобы убрать фильтры.')
+    trans = DB.Transaction(doc, 'IN_TOOL: убрать фильтры сеанса')
+    trans.Start()
+    try:
+        for unique_id, ids in session_added.items():
+            view = doc.GetElement(unique_id)
+            if view is None:
+                continue
+            attached = set(id_number(item) for item in view.GetFilters())
+            for number in ids:
+                if number in attached:
+                    view.RemoveFilter(DB.ElementId(number))
+        referenced = set(protected_ids)
+        try:
+            for view in DB.FilteredElementCollector(doc).OfClass(DB.View):
+                if not view.AreGraphicsOverridesAllowed():
+                    continue
+                referenced.update(id_number(item) for item in view.GetFilters())
+                if not view.IsTemplate and view.IsTemporaryViewPropertiesModeEnabled():
+                    entry = ownership(view)
+                    if not entry or not entry['owned']:
+                        referenced.update(session_created)
+        except Exception:
+            referenced.update(session_created)
+        for number, expected in session_created.items():
+            item = doc.GetElement(DB.ElementId(number))
+            meta = read_metadata(item) if item else None
+            if number not in referenced and meta and meta.get('slot') == expected['slot'] and meta.get('signature') == expected['signature']:
+                doc.Delete(item.Id)
+        if trans.Commit() != DB.TransactionStatus.Committed:
+            raise ValueError('Revit не подтвердил очистку фильтров.')
+    except Exception:
+        if trans.GetStatus() == DB.TransactionStatus.Started:
+            trans.RollBack()
+        raise
+    session_added.clear()
+    session_created.clear()
+
+
 class RequestHandler(UI.IExternalEventHandler):
     def __init__(self):
         self.pending = None
         self.closed = False
+        self.closing = False
+        self.settings_ready = False
+        self.cleanup = True
+        self.allow_close = False
+        self.token = 0
+        self.timer = None
+        self.browser = None
+        self.bridge_ready = False
 
     def GetName(self):
         return 'IN_TOOL: координация осей'
+
+    def reply(self, value):
+        try:
+            output.inject_script('window.gridReply({});'.format(model.json_for_html(value)))
+        except Exception:
+            pass
+
+    def fail_close(self, message):
+        self.closing = False
+        self.settings_ready = False
+        if self.timer:
+            self.timer.Stop()
+        self.reply({'message': 'Ошибка закрытия: ' + message, 'error': True, 'unfreeze': True})
+
+    def advance_close(self):
+        if not self.closing or not self.settings_ready or self.pending is not None:
+            return
+        self.pending = {'action': 'close_cleanup'}
+        result = external_event.Raise()
+        if result not in (UI.ExternalEventRequest.Accepted, UI.ExternalEventRequest.Pending):
+            self.pending = None
+            self.fail_close('Revit занят. Повторите закрытие.')
 
     def Execute(self, app):
         global last_view_info
@@ -553,6 +677,13 @@ class RequestHandler(UI.IExternalEventHandler):
             if not isinstance(request, dict):
                 raise ValueError('Некорректный запрос.')
             action = request.get('action')
+            if action == 'close_cleanup':
+                if self.cleanup:
+                    cleanup_session(app)
+                self.allow_close = True
+                from System import Action
+                output.window.Dispatcher.BeginInvoke(Action(output.window.Close))
+                return
             if action == 'refresh':
                 active_view(app)
                 reply = {'data': collect(), 'message': 'Таблица обновлена.'}
@@ -572,13 +703,16 @@ class RequestHandler(UI.IExternalEventHandler):
             else:
                 raise ValueError('Неизвестное действие.')
         except Exception as exc:
+            if request and request.get('action') == 'close_cleanup':
+                self.fail_close(str(exc))
+                return
             reply = {'message': 'Ошибка: {}'.format(exc), 'error': True}
         last_view_info = current_view_info(app)
         reply['view'] = last_view_info
-        try:
-            output.inject_script('window.gridReply({});'.format(model.json_for_html(reply)))
-        except Exception:
-            pass
+        self.reply(reply)
+        if self.closing:
+            from System import Action
+            output.window.Dispatcher.BeginInvoke(Action(self.advance_close))
 
 
 last_view_info = None
@@ -589,15 +723,25 @@ external_event = UI.ExternalEvent.Create(handler)
 def on_message(sender, args):
     try:
         request = json.loads(args.WebMessageAsJson)
+        if request.get('action') == 'close_settings':
+            if handler.closing and request.get('token') == handler.token and isinstance(request.get('cleanup'), bool):
+                handler.cleanup = request['cleanup']
+                handler.settings_ready = True
+                if handler.timer:
+                    handler.timer.Stop()
+                handler.advance_close()
+            return
+        if handler.closing:
+            return
         if handler.pending is not None:
-            output.inject_script('window.gridReply({});'.format(model.json_for_html({'message': 'Дождитесь завершения предыдущего действия.', 'error': True, 'view': last_view_info})))
+            handler.reply({'message': 'Дождитесь завершения предыдущего действия.', 'error': True, 'view': last_view_info})
             return
         handler.pending = request
-        if external_event.Raise() != UI.ExternalEventRequest.Accepted:
+        if external_event.Raise() not in (UI.ExternalEventRequest.Accepted, UI.ExternalEventRequest.Pending):
             handler.pending = None
-            output.inject_script('window.gridReply({});'.format(model.json_for_html({'message': 'Revit занят. Повторите действие.', 'error': True, 'view': last_view_info})))
+            handler.reply({'message': 'Revit занят. Повторите действие.', 'error': True, 'view': last_view_info})
     except Exception as exc:
-        output.inject_script('window.gridReply({});'.format(model.json_for_html({'message': 'Ошибка: {}'.format(exc), 'error': True, 'view': last_view_info})))
+        handler.reply({'message': 'Ошибка: {}'.format(exc), 'error': True, 'view': last_view_info})
 
 
 def find_webview(node):
@@ -611,11 +755,47 @@ def find_webview(node):
     return None
 
 
+def closing(sender, args):
+    if handler.allow_close:
+        return
+    if not handler.bridge_ready and handler.pending is None and not session_added and not session_created:
+        return
+    args.Cancel = True
+    if handler.closing:
+        return
+    handler.closing = True
+    handler.settings_ready = False
+    handler.token += 1
+    if handler.browser is None:
+        handler.cleanup = True
+        handler.settings_ready = True
+        handler.advance_close()
+        return
+    from System import TimeSpan
+    from System.Windows.Threading import DispatcherTimer
+    timer = DispatcherTimer()
+    timer.Interval = TimeSpan.FromSeconds(5)
+    def timeout(sender, args):
+        timer.Stop()
+        handler.fail_close('Не удалось получить состояние флажка. Повторите закрытие.')
+    timer.Tick += timeout
+    handler.timer = timer
+    timer.Start()
+    try:
+        output.inject_script('window.prepareClose({});'.format(handler.token))
+    except Exception as exc:
+        handler.fail_close(str(exc))
+
+
 def closed(sender, args):
     handler.closed = True
-    handler.pending = None
+    if handler.timer:
+        handler.timer.Stop()
+    if envvars.get_pyrevit_env_var(REGISTRY_KEY) is handler:
+        envvars.set_pyrevit_env_var(REGISTRY_KEY, None)
     try:
-        browser.WebMessageReceived -= on_message
+        if handler.browser:
+            handler.browser.WebMessageReceived -= on_message
         external_event.Dispose()
     except Exception:
         pass
@@ -625,6 +805,10 @@ if doc.IsFamilyDocument:
     output.print_html('Откройте документ проекта.')
 else:
     import os
+    handler.window = output.window
+    envvars.set_pyrevit_env_var(REGISTRY_KEY, handler)
+    output.window.Closing += closing
+    output.window.Closed += closed
     output.set_title('Координация осей')
     output.window.WaitReadyBrowser()
     # shortcut: installed runtime exposes WebView2 through its visual tree; use a public bridge when available.
@@ -632,9 +816,8 @@ else:
     if webview is None or webview.CoreWebView2 is None:
         output.print_html('Не найден браузер WebView2 окна вывода pyRevit. Обновите pyRevit и повторите запуск.')
     else:
-        browser = webview.CoreWebView2
-        browser.WebMessageReceived += on_message
-        output.window.Closed += closed
+        handler.browser = webview.CoreWebView2
+        handler.browser.WebMessageReceived += on_message
         with open(os.path.join(os.path.dirname(__file__), 'table.html'), 'r') as source:
             html = source.read().decode('utf-8-sig')
         style = html.split('<style>', 1)[1].split('</style>', 1)[0]
@@ -645,3 +828,4 @@ else:
         initial = collect()
         last_view_info = initial['view']
         output.inject_script(js.replace('__DATA__', model.json_for_html(initial)))
+        handler.bridge_ready = True
