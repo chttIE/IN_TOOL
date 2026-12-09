@@ -94,6 +94,8 @@ assert.deepStrictEqual(JSON.parse(autoWire),{action:'auto_refresh',enabled:true}
 const autoChild=require('child_process').spawnSync('python',['-m','unittest','tests.test_who_did_that.InspectorTests.test_auto_wire_message'],{encoding:'utf8',env:{...process.env,WHO_AUTO_WIRE_MESSAGE:autoWire}});
 assert.equal(autoChild.status,0,autoChild.stderr);
 ctx.window.inspectorReply({auto_refresh:false}); assert.equal(nodes.auto.checked,false);
+ctx.window.inspectorReply({status:'Ошибка',error:true}); assert.equal(nodes.status.textContent,'Ошибка'); assert.match(nodes.refresh.className,/warning/);
+ctx.window.inspectorReply({status:''}); assert.equal(nodes.status.textContent,''); assert.equal(nodes.refresh.className,'iconbutton');
 
 ctx.window.inspectorReply({auto_refresh:true}); assert.equal(nodes.auto.checked,true);
 ctx.window.inspectorReply({auto_refresh:false}); assert.equal(nodes.auto.checked,false);

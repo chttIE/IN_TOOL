@@ -49,7 +49,7 @@ assert json.loads(c.output.scripts[-1][22:-2])['auto_refresh'] is False
 assert json.loads(encoded) == snapshot and all(ord(char) < 128 for char in encoded)
 c.update(c.uiapp)
 reply = json.loads(c.output.scripts[-1][22:-2])
-assert reply['data'] == snapshot and reply['status'].startswith('Данные')
+assert reply['data'] == snapshot and reply['status'] == ''
 c.idling(None, None)
 assert json.loads(c.output.scripts[-1][22:-2])['stale'] is False
 c.show_error('Ошибка · Дверь')

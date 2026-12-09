@@ -167,7 +167,7 @@ class Handler(UI.IExternalEventHandler):
 
 
 class Controller(object):
-    host_kind = 'pyrevit-output-v3'
+    host_kind = 'pyrevit-output-v4'
 
     def __init__(self, uiapp):
         self.uiapp, self.active, self.pending = uiapp, True, False
@@ -186,7 +186,7 @@ class Controller(object):
             self.event = UI.ExternalEvent.Create(self.handler)
             self.output = script.get_output()
             self.window = self.output.window
-            self.output.set_title('Кто это сделал?')
+            self.output.set_title('Quick Properties')
             self.window.WaitReadyBrowser()
             webview = find_webview(self.window.Content)
             if webview is None or webview.CoreWebView2 is None:
@@ -237,7 +237,7 @@ class Controller(object):
         if not self.active:
             return
         if self.bootstrapped:
-            self.send({'data': snapshot, 'status': 'Данные обновлены · элементов: {}'.format(len(ids))})
+            self.send({'data': snapshot, 'status': ''})
         else:
             self.bootstrap(snapshot)
         self.state.recorded(signature)
@@ -303,7 +303,7 @@ class Controller(object):
                 return
             if self.failed:
                 return
-            self.send({'status': 'Выделение или документ изменились · нажмите «Обновить»' if stale else 'Данные соответствуют текущему выделению', 'stale': stale})
+            self.send({'status': 'Выделение или документ изменились · нажмите «Обновить»' if stale else '', 'stale': stale})
         except Exception as exc:
             if not self.failed:
                 self.show_error('Не удалось проверить выделение: {}'.format(exc))
@@ -386,7 +386,7 @@ def main():
         controller.request()
     except Exception as exc:
         forms = __import__('pyrevit', fromlist=['forms']).forms
-        forms.alert('Не удалось открыть инспектор. Требуются pyRevit 7 и WebView2.\n{}'.format(exc), title='Кто это сделал?')
+        forms.alert('Не удалось открыть инспектор. Требуются pyRevit 7 и WebView2.\n{}'.format(exc), title='Quick Properties')
 
 
 main()
