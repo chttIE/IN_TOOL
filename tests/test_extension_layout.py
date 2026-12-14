@@ -22,6 +22,8 @@ class ExtensionLayoutTests(unittest.TestCase):
             panel = installed / 'IN_TOOL.tab' / 'COORD.panel'
             for name in ('bundle.yaml', 'FillFloor.pushbutton/bundle.yaml',
                          'FillFloor.pushbutton/icon.png', 'FillFloor.pushbutton/script.py',
+                         'SchedulePower.pushbutton/bundle.yaml', 'SchedulePower.pushbutton/icon.png',
+                         'SchedulePower.pushbutton/script.py',
                          'WhoDidThat.pushbutton/bundle.yaml', 'WhoDidThat.pushbutton/icon.png',
                          'WhoDidThat.pushbutton/icon.dark.png', 'WhoDidThat.pushbutton/script.py',
                          'WhoDidThat.pushbutton/report.py', 'WhoDidThat.pushbutton/inspector.html',
