@@ -89,9 +89,17 @@ def calculate(doc, view, db):
                     raise ValueError('мощность не задана')
                 if power.StorageType != db.StorageType.Double:
                     raise ValueError('мощность имеет неверный тип')
-                if power.Definition.GetDataType() != db.SpecTypeId.HvacPower:
+                power_definition = power.Definition
+                if hasattr(power_definition, 'GetDataType'):
+                    is_power = power_definition.GetDataType() == db.SpecTypeId.HvacPower
+                elif hasattr(power_definition, 'GetSpecTypeId'):
+                    is_power = power_definition.GetSpecTypeId() == db.SpecTypeId.HvacPower
+                else:
+                    is_power = power_definition.ParameterType == db.ParameterType.HVACPower
+                if not is_power:
                     raise ValueError('параметр мощности не имеет типа «Тепловая мощность»')
-                watts = db.UnitUtils.ConvertFromInternalUnits(power.AsDouble(), db.UnitTypeId.Watts)
+                unit = db.UnitTypeId.Watts if hasattr(db, 'UnitTypeId') else db.DisplayUnitType.DUT_WATTS
+                watts = db.UnitUtils.ConvertFromInternalUnits(power.AsDouble(), unit)
                 if math.isnan(watts) or math.isinf(watts):
                     raise ValueError('мощность не является конечным числом')
                 total += watts

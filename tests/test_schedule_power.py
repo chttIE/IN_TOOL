@@ -97,10 +97,34 @@ class ScheduleTests(unittest.TestCase):
         _, changes, skipped = m.calculate(doc, View(Definition([])), DB)
         self.assertFalse(changes); self.assertIn('несколько параметров', skipped[0][1])
 
-    def test_rejects_non_power_dimension(self):
-        a = elem(1, 'a', 1)
-        a.Parameters[1].Definition.GetDataType = lambda: 'Length'
-        self.assertFalse(m.calculate(Doc([a]), View(Definition([])), DB)[1])
+    def test_power_api_versions_and_dimensions(self):
+        common = {name: getattr(DB, name) for name in (
+            'ViewSchedule', 'FilteredElementCollector', 'StorageType', 'ScheduleFieldType')}
+        def convert(value, unit):
+            self.assertIn(unit, ('Watts', 'DUT_WATTS'))
+            return value * 10
+        common['UnitUtils'] = SimpleNamespace(ConvertFromInternalUnits=convert)
+        forge_db = type('ForgeDB', (), dict(common, SpecTypeId=DB.SpecTypeId, UnitTypeId=DB.UnitTypeId))
+        legacy_db = type('LegacyDB', (), dict(common, ParameterType=SimpleNamespace(HVACPower='HvacPower'),
+                                               DisplayUnitType=SimpleNamespace(DUT_WATTS='DUT_WATTS')))
+        for api, db in (('GetDataType', forge_db), ('GetSpecTypeId', forge_db), ('ParameterType', legacy_db)):
+            for dimension in ('HvacPower', 'Length', 'Number'):
+                with self.subTest(api=api, dimension=dimension):
+                    elements = [elem(i, 'a', 199) for i in range(3)]
+                    for element in elements:
+                        definition = element.Parameters[1].Definition
+                        del definition.GetDataType
+                        if api == 'ParameterType':
+                            definition.ParameterType = dimension
+                        else:
+                            setattr(definition, api, lambda: dimension)
+                    _, changes, skipped = m.calculate(Doc(elements), View(Definition([field()])), db)
+                    if dimension == 'HvacPower':
+                        self.assertEqual(changes[0][1], 'ΣQрасч=5970 Вт')
+                        self.assertFalse(skipped)
+                    else:
+                        self.assertFalse(changes)
+                        self.assertIn('не имеет типа', skipped[0][1])
 
     def test_transaction_rolls_back_on_failed_set(self):
         class Transaction:
