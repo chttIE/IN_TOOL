@@ -67,13 +67,23 @@ def power_watts(element, typ, name, db):
         raise ValueError('мощность имеет неверный тип')
     power_definition = power.Definition
     if hasattr(power_definition, 'GetDataType'):
-        is_power = power_definition.GetDataType() == db.SpecTypeId.HvacPower
+        data_type = power_definition.GetDataType()
+        types = db.SpecTypeId
+        thermal = types.HvacPower
+        electrical = getattr(types, 'ElectricalPower', None) if name == NOMINAL else None
     elif hasattr(power_definition, 'GetSpecTypeId'):
-        is_power = power_definition.GetSpecTypeId() == db.SpecTypeId.HvacPower
+        data_type = power_definition.GetSpecTypeId()
+        types = db.SpecTypeId
+        thermal = types.HvacPower
+        electrical = getattr(types, 'ElectricalPower', None) if name == NOMINAL else None
     else:
-        is_power = power_definition.ParameterType == db.ParameterType.HVACPower
-    if not is_power:
-        raise ValueError('параметр мощности не имеет типа «Тепловая мощность»')
+        data_type = power_definition.ParameterType
+        types = db.ParameterType
+        thermal = types.HVACPower
+        electrical = getattr(types, 'ElectricalPower', None) if name == NOMINAL else None
+    if data_type != thermal and (electrical is None or data_type != electrical):
+        raise ValueError('параметр мощности не имеет типа «Тепловая мощность»{} (фактический тип: {})'.format(
+            ' или «Электрическая мощность»' if name == NOMINAL else '', getattr(data_type, 'TypeId', data_type)))
     unit = db.UnitTypeId.Watts if hasattr(db, 'UnitTypeId') else db.DisplayUnitType.DUT_WATTS
     watts = db.UnitUtils.ConvertFromInternalUnits(power.AsDouble(), unit)
     if math.isnan(watts) or math.isinf(watts):
@@ -84,15 +94,18 @@ def power_watts(element, typ, name, db):
 def total_lines(doc, elements, db):
     lines = []
     for name, label in ((NOMINAL, 'ΣQном'), (POWER, 'ΣQрасч')):
-        total, missing = 0.0, 0
+        total, missing, reasons = 0.0, 0, {}
         for element in elements:
             try:
                 total += power_watts(element, type_element(doc, element), name, db)
-            except Exception:
+            except Exception as error:
                 missing += 1
+                reason = '{}'.format(error) or type(error).__name__
+                reasons[reason] = reasons.get(reason, 0) + 1
         value = '{} Вт'.format(round_watts(total)) if missing < len(elements) else 'нет данных'
         if missing:
-            value += ' (не учтено: {})'.format(missing)
+            value += ' (не учтено: {}); «{}»: {}'.format(
+                missing, name, '; '.join('{}: {}'.format(reason, count) for reason, count in sorted(reasons.items())))
         lines.append('{}={}'.format(label, value))
     return lines
 

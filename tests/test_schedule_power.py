@@ -47,7 +47,7 @@ class DB:
     FilteredElementCollector = Collector
     StorageType = SimpleNamespace(String='String', Integer='Integer', Double='Double', ElementId='ElementId')
     ScheduleFieldType = SimpleNamespace(Instance='Instance', ElementType='ElementType')
-    SpecTypeId = SimpleNamespace(HvacPower='HvacPower')
+    SpecTypeId = SimpleNamespace(HvacPower='HvacPower', ElectricalPower='ElectricalPower')
     UnitTypeId = SimpleNamespace(Watts='Watts')
     UnitUtils = SimpleNamespace(ConvertFromInternalUnits=lambda x, unit: x * 10)
     TransactionStatus = SimpleNamespace(Started='started', Committed='committed')
@@ -105,10 +105,10 @@ class ScheduleTests(unittest.TestCase):
             return value * 10
         common['UnitUtils'] = SimpleNamespace(ConvertFromInternalUnits=convert)
         forge_db = type('ForgeDB', (), dict(common, SpecTypeId=DB.SpecTypeId, UnitTypeId=DB.UnitTypeId))
-        legacy_db = type('LegacyDB', (), dict(common, ParameterType=SimpleNamespace(HVACPower='HvacPower'),
+        legacy_db = type('LegacyDB', (), dict(common, ParameterType=SimpleNamespace(HVACPower='HvacPower', ElectricalPower='ElectricalPower'),
                                                DisplayUnitType=SimpleNamespace(DUT_WATTS='DUT_WATTS')))
         for api, db in (('GetDataType', forge_db), ('GetSpecTypeId', forge_db), ('ParameterType', legacy_db)):
-            for dimension in ('HvacPower', 'Length', 'Number'):
+            for dimension in ('HvacPower', 'ElectricalPower', 'Length', 'Number', 'ApparentPower'):
                 with self.subTest(api=api, dimension=dimension):
                     elements = [elem(i, 'a', 199) for i in range(3)]
                     for element in elements:
@@ -144,10 +144,13 @@ class ScheduleTests(unittest.TestCase):
         a.Parameters.append(Parameter(m.NOMINAL, 0))
         b.Parameters.append(Parameter(m.NOMINAL, 5))
         b.Parameters[-1].Definition.GetDataType = lambda: 'Length'
-        self.assertEqual(m.total_lines(Doc([a, b, c]), [a, b, c], DB),
-                         ['ΣQном=0 Вт (не учтено: 2)', 'ΣQрасч=0 Вт (не учтено: 2)'])
-        self.assertEqual(m.total_lines(Doc([c]), [c], DB),
-                         ['ΣQном=нет данных (не учтено: 1)', 'ΣQрасч=нет данных (не учтено: 1)'])
+        nominal, thermal = m.total_lines(Doc([a, b, c]), [a, b, c], DB)
+        self.assertIn('ΣQном=0 Вт (не учтено: 2); «ADSK_Номинальная мощность»:', nominal)
+        self.assertIn('фактический тип: Length', nominal)
+        self.assertIn('мощность не задана: 1', nominal)
+        self.assertIn('ΣQрасч=0 Вт (не учтено: 2); «ADSK_Тепловая мощность»:', thermal)
+        self.assertIn('мощность не является конечным числом: 1', thermal)
+        self.assertIn('ΣQном=нет данных (не учтено: 1)', m.total_lines(Doc([c]), [c], DB)[0])
 
     def test_main_prints_totals_after_skipped_and_omits_empty(self):
         import sys
@@ -167,6 +170,46 @@ class ScheduleTests(unittest.TestCase):
             doc.elements = []
             m.main()
             self.assertEqual(len(messages), 1)
+
+    def test_nominal_electrical_power_api_versions_and_totals(self):
+        legacy = type('LegacyDB', (DB,), {'ParameterType': SimpleNamespace(HVACPower='HvacPower', ElectricalPower='ElectricalPower')})
+        for api, db in (('GetDataType', DB), ('GetSpecTypeId', DB), ('ParameterType', legacy)):
+            for dimension in ('HvacPower', 'ElectricalPower', 'Number', 'Length', 'ApparentPower'):
+                with self.subTest(api=api, dimension=dimension):
+                    element = elem(1, 'a', 2)
+                    nominal = Parameter(m.NOMINAL, 5)
+                    del nominal.Definition.GetDataType
+                    if api == 'ParameterType':
+                        nominal.Definition.ParameterType = dimension
+                    else:
+                        setattr(nominal.Definition, api, lambda: dimension)
+                    element.Parameters.append(nominal)
+                    totals = m.total_lines(Doc([element]), [element], db)
+                    if dimension in ('HvacPower', 'ElectricalPower'):
+                        self.assertEqual(totals, ['ΣQном=50 Вт', 'ΣQрасч=20 Вт'])
+                    else:
+                        self.assertIn('фактический тип: {}'.format(dimension), totals[0])
+                        self.assertEqual(totals[1], 'ΣQрасч=20 Вт')
+
+    def test_totals_compact_reasons_and_html_escaping(self):
+        from unittest.mock import patch
+        import sys
+        elements = [elem(i, 'a', 1) for i in range(100)]
+        for element in elements[:50]:
+            parameter = Parameter(m.NOMINAL, 1)
+            parameter.Definition.GetDataType = lambda: '<Length&>'
+            element.Parameters.append(parameter)
+        doc = Doc(elements)
+        doc.ActiveView = View(Definition([field()]))
+        messages = []
+        pyrevit = SimpleNamespace(DB=DB, forms=SimpleNamespace(alert=lambda *args, **kwargs: self.fail(args)),
+                                  revit=SimpleNamespace(doc=doc), script=SimpleNamespace(get_output=lambda: SimpleNamespace(print_html=messages.append)))
+        with patch.object(m, 'apply', return_value=100), patch.dict(sys.modules, {'pyrevit': pyrevit}):
+            m.main()
+        self.assertIn('мощность не задана: 50', messages[-2])
+        self.assertIn('&lt;Length&amp;&gt;): 50', messages[-2])
+        self.assertLess(len(messages[-2]), 300)
+        self.assertIn('ΣQрасч=1000 Вт', messages[-1])
 
     def test_transaction_rolls_back_on_failed_set(self):
         class Transaction:
