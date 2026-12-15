@@ -5,6 +5,7 @@ import math
 from xml.sax.saxutils import escape
 
 POWER = 'ADSK_Тепловая мощность'
+NOMINAL = 'ADSK_Номинальная мощность'
 NOTE = 'ADSK_Примечание'
 
 
@@ -56,6 +57,50 @@ def group_fields(definition, db):
     return fields
 
 
+def power_watts(element, typ, name, db):
+    power = named(element, name)
+    if power is None:
+        power = named(typ, name)
+    if power is None or not power.HasValue:
+        raise ValueError('мощность не задана')
+    if power.StorageType != db.StorageType.Double:
+        raise ValueError('мощность имеет неверный тип')
+    power_definition = power.Definition
+    if hasattr(power_definition, 'GetDataType'):
+        is_power = power_definition.GetDataType() == db.SpecTypeId.HvacPower
+    elif hasattr(power_definition, 'GetSpecTypeId'):
+        is_power = power_definition.GetSpecTypeId() == db.SpecTypeId.HvacPower
+    else:
+        is_power = power_definition.ParameterType == db.ParameterType.HVACPower
+    if not is_power:
+        raise ValueError('параметр мощности не имеет типа «Тепловая мощность»')
+    unit = db.UnitTypeId.Watts if hasattr(db, 'UnitTypeId') else db.DisplayUnitType.DUT_WATTS
+    watts = db.UnitUtils.ConvertFromInternalUnits(power.AsDouble(), unit)
+    if math.isnan(watts) or math.isinf(watts):
+        raise ValueError('мощность не является конечным числом')
+    return watts
+
+
+def total_lines(doc, elements, db):
+    lines = []
+    for name, label in ((NOMINAL, 'ΣQном'), (POWER, 'ΣQрасч')):
+        total, missing = 0.0, 0
+        for element in elements:
+            try:
+                total += power_watts(element, type_element(doc, element), name, db)
+            except Exception:
+                missing += 1
+        value = '{} Вт'.format(round_watts(total)) if missing < len(elements) else 'нет данных'
+        if missing:
+            value += ' (не учтено: {})'.format(missing)
+        lines.append('{}={}'.format(label, value))
+    return lines
+
+
+def round_watts(total):
+    return int(math.floor(total + 0.5)) if total >= 0 else int(math.ceil(total - 0.5))
+
+
 def calculate(doc, view, db):
     if not isinstance(view, db.ViewSchedule) or view.IsTemplate:
         raise ValueError('Откройте спецификацию проекта.')
@@ -82,27 +127,7 @@ def calculate(doc, view, db):
         targets, total, reasons = [], 0.0, []
         for element, typ in members:
             try:
-                power = named(element, POWER)
-                if power is None:
-                    power = named(typ, POWER)
-                if power is None or not power.HasValue:
-                    raise ValueError('мощность не задана')
-                if power.StorageType != db.StorageType.Double:
-                    raise ValueError('мощность имеет неверный тип')
-                power_definition = power.Definition
-                if hasattr(power_definition, 'GetDataType'):
-                    is_power = power_definition.GetDataType() == db.SpecTypeId.HvacPower
-                elif hasattr(power_definition, 'GetSpecTypeId'):
-                    is_power = power_definition.GetSpecTypeId() == db.SpecTypeId.HvacPower
-                else:
-                    is_power = power_definition.ParameterType == db.ParameterType.HVACPower
-                if not is_power:
-                    raise ValueError('параметр мощности не имеет типа «Тепловая мощность»')
-                unit = db.UnitTypeId.Watts if hasattr(db, 'UnitTypeId') else db.DisplayUnitType.DUT_WATTS
-                watts = db.UnitUtils.ConvertFromInternalUnits(power.AsDouble(), unit)
-                if math.isnan(watts) or math.isinf(watts):
-                    raise ValueError('мощность не является конечным числом')
-                total += watts
+                total += power_watts(element, typ, POWER, db)
                 note = named(element, NOTE)
                 if note is None:
                     raise ValueError('нет параметра экземпляра «{}»'.format(NOTE))
@@ -114,7 +139,7 @@ def calculate(doc, view, db):
         if reasons:
             skipped.append((len(members), '; '.join(reasons)))
         else:
-            value = 'ΣQрасч={} Вт'.format(int(math.floor(total + 0.5)) if total >= 0 else int(math.ceil(total - 0.5)))
+            value = 'ΣQрасч={} Вт'.format(round_watts(total))
             changes.append((targets, value))
     return elements, changes, skipped
 
@@ -149,6 +174,7 @@ def main():
     from pyrevit import DB, forms, revit, script
     try:
         elements, changes, skipped = calculate(revit.doc, revit.doc.ActiveView, DB)
+        totals = total_lines(revit.doc, elements, DB) if elements else []
         count = apply(revit.doc, DB, changes)
     except Exception as error:
         forms.alert('Расчёт не выполнен: {}'.format(error), title='Сумма мощности')
@@ -157,6 +183,8 @@ def main():
     output.print_html('<h2>Сумма мощности</h2><p>Элементов в спецификации: {}; записано: {}; групп пропущено: {}.</p>'.format(len(elements), count, len(skipped)))
     for size, reason in skipped:
         output.print_html('<p>Пропущена группа ({} элементов): {}</p>'.format(size, escape(reason)))
+    for line in totals:
+        output.print_html('<p>{}</p>'.format(escape(line)))
 
 
 if __name__ == '__main__':

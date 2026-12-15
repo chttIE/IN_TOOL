@@ -126,6 +126,48 @@ class ScheduleTests(unittest.TestCase):
                         self.assertFalse(changes)
                         self.assertIn('не имеет типа', skipped[0][1])
 
+    def test_totals_cover_groups_itemized_and_type_fallback(self):
+        a, b, c = elem(1, 'a', 1.24, True), elem(2, 'a', 2.24), elem(3, 'b', 0)
+        a.type_id = 10
+        b.Parameters.append(Parameter(m.NOMINAL, 0))
+        c.Parameters.append(Parameter(m.NOMINAL, 1.26))
+        doc = Doc([a, b, c], {10: Element(10, [Parameter(m.NOMINAL, 2.26)])})
+        definition = Definition([field()])
+        for itemized in (False, True):
+            definition.IsItemized = itemized
+            elements, _, skipped = m.calculate(doc, View(definition), DB)
+            self.assertTrue(skipped)
+            self.assertEqual(m.total_lines(doc, elements, DB), ['ΣQном=35 Вт', 'ΣQрасч=35 Вт'])
+
+    def test_totals_missing_zero_invalid_and_dimension(self):
+        a, b, c = elem(1, 'a', 0), elem(2, 'b', float('nan')), elem(3, 'c', None)
+        a.Parameters.append(Parameter(m.NOMINAL, 0))
+        b.Parameters.append(Parameter(m.NOMINAL, 5))
+        b.Parameters[-1].Definition.GetDataType = lambda: 'Length'
+        self.assertEqual(m.total_lines(Doc([a, b, c]), [a, b, c], DB),
+                         ['ΣQном=0 Вт (не учтено: 2)', 'ΣQрасч=0 Вт (не учтено: 2)'])
+        self.assertEqual(m.total_lines(Doc([c]), [c], DB),
+                         ['ΣQном=нет данных (не учтено: 1)', 'ΣQрасч=нет данных (не учтено: 1)'])
+
+    def test_main_prints_totals_after_skipped_and_omits_empty(self):
+        import sys
+        from unittest.mock import patch
+        messages = []
+        output = SimpleNamespace(print_html=messages.append)
+        doc = Doc([elem(1, 'a', 2, True)])
+        doc.ActiveView = View(Definition([field()]))
+        pyrevit = SimpleNamespace(DB=DB, forms=SimpleNamespace(alert=lambda *args, **kwargs: self.fail(args)),
+                                  revit=SimpleNamespace(doc=doc), script=SimpleNamespace(get_output=lambda: output))
+        with patch.dict(sys.modules, {'pyrevit': pyrevit}):
+            m.main()
+            self.assertIn('Пропущена группа', messages[-3])
+            self.assertIn('ΣQном=нет данных (не учтено: 1)', messages[-2])
+            self.assertIn('ΣQрасч=20 Вт', messages[-1])
+            messages[:] = []
+            doc.elements = []
+            m.main()
+            self.assertEqual(len(messages), 1)
+
     def test_transaction_rolls_back_on_failed_set(self):
         class Transaction:
             instance = None
