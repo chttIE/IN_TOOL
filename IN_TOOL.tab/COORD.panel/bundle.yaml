@@ -4,3 +4,4 @@ layout:
   - GridCoordination
   - SchedulePower
   - ScheduleSplit
+  - ParameterConstructor
