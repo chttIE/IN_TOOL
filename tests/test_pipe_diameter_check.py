@@ -7,23 +7,6 @@ spec = importlib.util.spec_from_file_location('diameter_check', str(path))
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-class Commands:
-    calls = []
-    result = object()
-    @classmethod
-    def LookupCommandId(cls, name):
-        cls.calls.append(name)
-        return cls.result
-
-class UI:
-    def __init__(self, can=True, fail=None): self.can = can; self.fail = fail; self.posted = []
-    def CanPostCommand(self, cmd):
-        if self.fail == 'can': raise ValueError('can failed')
-        return self.can
-    def PostCommand(self, cmd):
-        if self.fail == 'post': raise ValueError('post failed')
-        self.posted.append(cmd)
-
 class Owner:
     def __init__(self, ident, fitting=False): self.Id = ident; self.fitting = fitting
 class Connector:
@@ -34,23 +17,10 @@ class Connector:
     def IsConnectedTo(self, other): return other in self.connected
 
 class Tests(unittest.TestCase):
-    def setUp(self): Commands.calls = []; Commands.result = object()
     def test_detect(self):
         self.assertTrue(mod.defective((1, 0, 1)))
         self.assertFalse(mod.defective((1, 1, 1)))
         self.assertFalse(mod.defective(None))
-    def test_post_once(self):
-        ui = UI()
-        self.assertTrue(mod.post_reapply(lambda: ui, Commands)[0])
-        self.assertEqual(Commands.calls, ['ID_REAPPLY_TYPE'])
-        self.assertEqual(ui.posted, [Commands.result])
-    def test_unavailable(self):
-        Commands.result = None
-        self.assertFalse(mod.post_reapply(lambda: UI(), Commands)[0])
-        Commands.result = object()
-        for ui in (UI(False), UI(fail='can'), UI(fail='post')):
-            self.assertFalse(mod.post_reapply(lambda: ui, Commands)[0])
-            self.assertEqual(ui.posted, [])
     def test_physical_fitting_selection(self):
         pipe, fitting, logical = Owner(1), Owner(2, True), Owner(3, True)
         c, f, l = Connector(pipe), Connector(fitting), Connector(logical, 'Logical')
@@ -61,8 +31,20 @@ class Tests(unittest.TestCase):
     def test_no_transactions(self):
         self.assertNotIn('DB.Transaction', path.read_text(encoding='utf-8'))
 
-    def test_uiapp_resolution_error_is_reported(self):
-        def unavailable(): raise ValueError('host unavailable')
-        ok, message = mod.post_reapply(unavailable, Commands)
-        self.assertFalse(ok)
-        self.assertIn('host unavailable', message)
+    def test_report_group_and_incomplete(self):
+        class Output:
+            def __init__(self): self.calls = []
+            def linkify(self, ids, title=None): self.calls.append((ids, title)); return 'link'
+        pipe, fitting, logical, other = Owner(1), Owner(2, True), Owner(3, True), Owner(4)
+        c, f, l, o = Connector(pipe), Connector(fitting), Connector(logical, 'Logical'), Connector(other)
+        c.AllRefs = [f, f, l, o]; c.connected.update([f, o])
+        pipe.ConnectorManager = type('Manager', (), {'Connectors': [c]})()
+        output = Output()
+        mod.report_link(output, pipe, lambda owner: owner.fitting)
+        self.assertEqual(output.calls[0][0], [1, 2])
+        c.AllRefs = []
+        mod.report_link(output, pipe, lambda owner: owner.fitting)
+        self.assertEqual(output.calls[-1][0], [1])
+        pipe.ConnectorManager = None
+        self.assertIn('только труба', mod.report_link(output, pipe, lambda owner: owner.fitting))
+        self.assertEqual(output.calls[-1][0], 1)

@@ -35,24 +35,20 @@ def fitting_ids(pipe, is_fitting):
     return result
 
 
-def post_reapply(get_uiapp, command_id):
+def report_link(output, pipe, is_fitting):
     try:
-        uiapp = get_uiapp()
-        command = command_id.LookupCommandId('ID_REAPPLY_TYPE')
-        if command is None:
-            return False, 'Команда Revit не найдена.'
-        if not uiapp.CanPostCommand(command):
-            return False, 'Команда Revit сейчас недоступна.'
-        uiapp.PostCommand(command)
-        return True, 'Команда передана в очередь Revit; выполнение зависит от доступности команды после завершения скрипта. Повторите проверку, чтобы оценить результат.'
+        ids = [pipe.Id]
+        for eid in fitting_ids(pipe, is_fitting):
+            if eid not in ids:
+                ids.append(eid)
+        return output.linkify(ids, title='Труба {} + фитинги ({})'.format(pipe.Id, len(ids) - 1))
     except Exception as exc:
-        return False, 'Не удалось запустить команду Revit: {}'.format(exc)
+        return '{} — только труба; фитинги не определены: {}'.format(output.linkify(pipe.Id), exc)
 
 
 def main():
-    from pyrevit import revit, DB, forms, script, HOST_APP
+    from pyrevit import revit, DB, forms, script
     from Autodesk.Revit.DB.Plumbing import Pipe
-    from Autodesk.Revit.UI import RevitCommandId
     from System.Collections.Generic import List
     doc = revit.doc
     uidoc = revit.uidoc
@@ -83,29 +79,10 @@ def main():
     bad = [p for p in pipes if defective(values(p))]
     output.print_md('Не удалось прочитать параметры: {}'.format(unreadable))
     output.print_md('### Трубы с нулевым внутренним или наружным диаметром: {}'.format(len(bad)))
+    is_fitting = lambda owner: owner.Category and owner.Category.Id == DB.ElementId(DB.BuiltInCategory.OST_PipeFitting)
     for p in bad:
-        output.print_md('* {}'.format(output.linkify(p.Id)))
-    if not bad:
-        return
-    output.print_md('Штатная команда Revit может изменить фитинги согласно настройкам трассировки.')
-    action = forms.CommandSwitchWindow.show(['Выбрать трубы', 'Повторно применить тип (Revit)'], message='Действие')
-    if not action:
-        return
-    selection = {p.Id for p in bad}
-    for p in bad:
-        try:
-            for eid in fitting_ids(p, lambda owner: owner.Category and owner.Category.Id == DB.ElementId(DB.BuiltInCategory.OST_PipeFitting)):
-                selection.add(eid)
-        except Exception:
-            output.print_md('* {}: не удалось определить все соединённые фитинги.'.format(output.linkify(p.Id)))
-    uidoc.Selection.SetElementIds(List[DB.ElementId](list(selection)))
-    if action == 'Выбрать трубы':
-        return
-
-    ok, message = post_reapply(lambda: HOST_APP.uiapp, RevitCommandId)
-    output.print_md(message)
-    if not ok:
-        forms.alert(message + ' Выделение сохранено; выполните «Повторно применить тип» вручную.')
+        output.print_md('* {}'.format(report_link(output, p, is_fitting)))
+    output.print_md('Нажмите ссылку одной трубы, затем штатное «Повторно применить тип»; повторите проверку.')
 
 
 if __name__ == '__main__':
