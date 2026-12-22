@@ -86,3 +86,58 @@ class DiameterTests(unittest.TestCase):
         group = Transaction()
         self.assertFalse(mod.attempt(group, FailedStart(), lambda: None, lambda: True, 'Committed'))
         self.assertTrue(group.rolled)
+
+
+class Owner:
+    def __init__(self, ident): self.Id = ident; self.connectors = []
+
+
+class Connector:
+    def __init__(self, owner, kind='End'):
+        self.Owner = owner; self.ConnectorType = kind; self.AllRefs = []; self.connected = set()
+        owner.connectors.append(self)
+    @property
+    def IsConnected(self): return bool(self.connected)
+    def IsConnectedTo(self, other): return other in self.connected
+
+
+def connect(a, b):
+    a.AllRefs.append(b); b.AllRefs.append(a)
+    a.connected.add(b); b.connected.add(a)
+
+
+class PhysicalConnectionTests(unittest.TestCase):
+    def test_logical_references_are_never_inspected(self):
+        class Logical(Connector):
+            @property
+            def IsConnected(self): raise AssertionError('logical inspected')
+            @property
+            def Origin(self): raise AssertionError('logical geometry inspected')
+            @property
+            def Radius(self): raise AssertionError('logical geometry inspected')
+        a, b = Owner(1), Owner(2)
+        c, logical = Connector(a), Logical(b, 'Logical')
+        c.AllRefs.append(logical)
+        self.assertEqual(mod.physical_refs(logical), [])
+        self.assertEqual(mod.physical_refs(c), [])
+        self.assertEqual(list(mod.neighborhood(a, lambda x: x.connectors, lambda x: x, str)), [1])
+
+    def test_pipe_fitting_pipe_and_direct_pipe(self):
+        a, fitting, b, direct = [Owner(i) for i in range(4)]
+        connect(Connector(a), Connector(fitting))
+        connect(Connector(fitting), Connector(b))
+        connect(Connector(a), Connector(direct))
+        result = mod.neighborhood(a, lambda x: x.connectors, lambda x: x, str)
+        self.assertEqual(set(result), {0, 1, 2, 3})
+        logical = Connector(Owner(8), 'Logical')
+        a.connectors[0].AllRefs.append(logical)
+        self.assertEqual(set(mod.neighborhood(a, lambda x: x.connectors, lambda x: x, str)), set(result))
+
+    def test_unsupported_neighbor_is_identified(self):
+        a, b = Owner(1), Owner(2)
+        connect(Connector(a), Connector(b))
+        def get(element):
+            if element.Id == 2: raise ValueError('unsupported')
+            return element.connectors
+        with self.assertRaisesRegex(ValueError, 'category / name / ID 2'):
+            mod.neighborhood(a, get, lambda x: x, lambda e: 'category / name / ID {}'.format(e.Id))
