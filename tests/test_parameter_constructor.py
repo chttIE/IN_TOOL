@@ -3,7 +3,7 @@ import ast
 import pathlib
 import unittest
 
-PATH = pathlib.Path(__file__).parents[1] / 'IN_TOOL.tab/COORD.panel/ParameterConstructor.pushbutton/model.py'
+PATH = pathlib.Path(__file__).parents[1] / 'IN_TOOL.tab/PARAMETER.panel/ParameterConstructor.pushbutton/model.py'
 spec = importlib.util.spec_from_file_location('constructor_model', PATH)
 model = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(model)

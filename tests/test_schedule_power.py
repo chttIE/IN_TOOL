@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from types import SimpleNamespace
 
-spec = importlib.util.spec_from_file_location('schedule_power', Path(__file__).parents[1] / 'IN_TOOL.tab/COORD.panel/SchedulePower.pushbutton/script.py')
+spec = importlib.util.spec_from_file_location('schedule_power', Path(__file__).parents[1] / 'IN_TOOL.tab/OTHER.panel/Tools.pulldown/SchedulePower.pushbutton/script.py')
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 

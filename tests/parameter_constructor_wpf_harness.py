@@ -13,12 +13,12 @@ from System.Windows.Media import PixelFormats
 from System.Windows.Media.Imaging import RenderTargetBitmap, PngBitmapEncoder, BitmapFrame
 from System.IO import FileStream, FileMode
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-xaml = open(os.path.join(root, 'IN_TOOL.tab', 'COORD.panel', 'ParameterConstructor.pushbutton', 'editor.xaml')).read().decode('utf-8-sig')
+xaml = open(os.path.join(root, 'IN_TOOL.tab', 'PARAMETER.panel', 'ParameterConstructor.pushbutton', 'editor.xaml')).read().decode('utf-8-sig')
 xaml = re.sub(r'\s(?:SelectionChanged|Click|CellEditEnding|TextChanged|KeyDown|PreviewKeyDown)="[^"]*"', '', xaml)
 w = XamlReader.Parse(xaml)
 w.Content.Background = w.Background
 w.Left = -10000; w.Top = -10000
-source = open(os.path.join(root, 'IN_TOOL.tab', 'COORD.panel', 'ParameterConstructor.pushbutton', 'script.py')).read().decode('utf-8-sig')
+source = open(os.path.join(root, 'IN_TOOL.tab', 'PARAMETER.panel', 'ParameterConstructor.pushbutton', 'script.py')).read().decode('utf-8-sig')
 namespace = {}
 exec source[source.index('class Part(object):'):source.index('\ndef item(')] in namespace
 Part = namespace['Part']

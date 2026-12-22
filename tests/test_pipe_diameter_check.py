@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-path = Path(__file__).resolve().parents[1] / 'IN_TOOL.tab/COORD.panel/PipeDiameterCheck.pushbutton/script.py'
+path = Path(__file__).resolve().parents[1] / 'IN_TOOL.tab/OTHER.panel/Tools.pulldown/PipeDiameterCheck.pushbutton/script.py'
 spec = importlib.util.spec_from_file_location('diameter_check', str(path))
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)

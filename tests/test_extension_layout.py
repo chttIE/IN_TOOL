@@ -19,24 +19,30 @@ class ExtensionLayoutTests(unittest.TestCase):
             for name in ('bundle.yaml', 'Update.pushbutton/bundle.yaml', 'Update.pushbutton/script.py',
                          'Update.pushbutton/updater.py', 'Update.pushbutton/icon.png', 'Update.pushbutton/icon.dark.png'):
                 self.assertTrue((service / name).is_file(), name)
-            panel = installed / 'IN_TOOL.tab' / 'COORD.panel'
-            for name in ('bundle.yaml', 'FillFloor.pushbutton/bundle.yaml',
-                         'FillFloor.pushbutton/icon.png', 'FillFloor.pushbutton/script.py',
-                         'SchedulePower.pushbutton/bundle.yaml', 'SchedulePower.pushbutton/icon.png',
-                         'SchedulePower.pushbutton/script.py',
-                         'ScheduleSplit.pushbutton/bundle.yaml', 'ScheduleSplit.pushbutton/icon.png',
-                         'ScheduleSplit.pushbutton/icon.dark.png', 'ScheduleSplit.pushbutton/script.py',
-                         'ParameterConstructor.pushbutton/bundle.yaml', 'ParameterConstructor.pushbutton/icon.png',
-                         'ParameterConstructor.pushbutton/icon.dark.png', 'ParameterConstructor.pushbutton/script.py',
-                         'ParameterConstructor.pushbutton/model.py', 'ParameterConstructor.pushbutton/editor.xaml',
-                         'ParameterConstructor.pushbutton/preview.xaml',
-                         'WhoDidThat.pushbutton/bundle.yaml', 'WhoDidThat.pushbutton/icon.png',
-                         'WhoDidThat.pushbutton/icon.dark.png', 'WhoDidThat.pushbutton/script.py',
-                         'WhoDidThat.pushbutton/report.py', 'WhoDidThat.pushbutton/inspector.html',
-                         'GridCoordination.pushbutton/bundle.yaml', 'GridCoordination.pushbutton/icon.png',
-                         'GridCoordination.pushbutton/icon.dark.png', 'GridCoordination.pushbutton/script.py',
-                         'GridCoordination.pushbutton/model.py', 'GridCoordination.pushbutton/table.html'):
-                self.assertTrue((panel / name).is_file(), name)
+            tab = installed / 'IN_TOOL.tab'
+            expected = {
+                'bundle.yaml': ['SERVICE', 'COORD', 'PARAMETER', 'FAMILY', 'OTHER'],
+                'COORD.panel/bundle.yaml': ['WhoDidThat', 'GridCoordination', 'ScheduleSplit'],
+                'PARAMETER.panel/bundle.yaml': ['ParameterConstructor'],
+                'OTHER.panel/bundle.yaml': ['Tools'],
+                'OTHER.panel/Tools.pulldown/bundle.yaml': ['PipeDiameterCheck', 'SchedulePower', 'FillFloor'],
+            }
+            for path, names in expected.items():
+                lines = (tab / path).read_text(encoding='utf-8').splitlines()
+                actual = [line.strip()[2:] for line in lines if line.strip().startswith('- ')]
+                self.assertEqual(actual, names, path)
+                self.assertEqual(len(actual), len(set(actual)), path)
+            for panel, names in {
+                'COORD.panel': ['WhoDidThat', 'GridCoordination', 'ScheduleSplit'],
+                'PARAMETER.panel': ['ParameterConstructor'],
+                'OTHER.panel/Tools.pulldown': ['PipeDiameterCheck', 'SchedulePower', 'FillFloor'],
+            }.items():
+                self.assertEqual(sorted(p.name for p in (tab / panel).glob('*.pushbutton')),
+                                 sorted(name + '.pushbutton' for name in names))
+                for name in names:
+                    for file in ('bundle.yaml', 'script.py', 'icon.png'):
+                        self.assertTrue((tab / panel / (name + '.pushbutton') / file).is_file())
+
 
 
 if __name__ == '__main__':

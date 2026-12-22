@@ -1,8 +1,4 @@
 layout:
-  - FillFloor
   - WhoDidThat
   - GridCoordination
-  - SchedulePower
   - ScheduleSplit
-  - ParameterConstructor
-  - PipeDiameterCheck
