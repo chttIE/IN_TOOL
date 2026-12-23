@@ -9,6 +9,17 @@ spec.loader.exec_module(model)
 
 
 class ModelTests(unittest.TestCase):
+    def test_structured_header_editor(self):
+        self.assertEqual(model.compose_header(' Диаметр ','LENGTH','MILLIMETERS'),'Диаметр##LENGTH##MILLIMETERS')
+        self.assertEqual(model.compose_header('Описание','','',True),'Описание')
+        for args in [('','NUMBER','GENERAL'),('a##b','NUMBER','GENERAL'),('x','BOGUS','GENERAL')]:
+            with self.assertRaises(ValueError):model.compose_header(*args)
+
+    def test_existing_lookup_formula(self):
+        self.assertEqual(model.parse_lookup_formula('size_lookup("T","D", if(A, 1, 2), Width, Height)'),('T','D','if(A, 1, 2)',['Width','Height']))
+        for value in ('A+size_lookup("T","D",0,X)','size_lookup("T","D",0)','size_lookup("T","D",if(A, 0), X'):
+            with self.assertRaises(ValueError):model.parse_lookup_formula(value)
+
     def test_roundtrip_csv(self):
         for encoding in ('utf-8', 'utf-8-sig', 'cp1251'):
             headers = ['Описание', 'Диаметр##LENGTH##MILLIMETERS']

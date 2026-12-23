@@ -1,0 +1,65 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="IN_TOOL · Нарезка спецификаций" Width="980" Height="700" MinWidth="780" MinHeight="540" WindowStartupLocation="CenterScreen" Background="#F3F5F8" Foreground="#182333" FontFamily="Segoe UI" FontSize="13">
+ <Window.Resources>
+  <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+  <Style x:Key="Hint" TargetType="TextBlock"><Setter Property="Foreground" Value="#718096"/><Setter Property="FontSize" Value="11"/><Setter Property="TextWrapping" Value="Wrap"/></Style>
+  <Style x:Key="Caption" TargetType="TextBlock"><Setter Property="Foreground" Value="#53657E"/><Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,0,0,4"/></Style>
+  <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="White"/><Setter Property="BorderBrush" Value="#DCE2EB"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="10"/><Setter Property="Padding" Value="14"/></Style>
+  <Style TargetType="TextBox"><Setter Property="BorderBrush" Value="#CBD5E1"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="7,5"/><Setter Property="MinHeight" Value="30"/><Setter Property="VerticalContentAlignment" Value="Center"/><Setter Property="Background" Value="#FFFFFF"/></Style>
+  <Style TargetType="ComboBox"><Setter Property="BorderBrush" Value="#CBD5E1"/><Setter Property="MinHeight" Value="32"/><Setter Property="Padding" Value="6,4"/><Setter Property="IsTextSearchEnabled" Value="True"/><Setter Property="MaxDropDownHeight" Value="280"/><Setter Property="Margin" Value="0,3,0,0"/></Style>
+  <Style TargetType="Button"><Setter Property="BorderBrush" Value="#CBD5E1"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Background" Value="White"/><Setter Property="Foreground" Value="#334155"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Padding" Value="15,8"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="Frame" CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="Opacity" Value=".83"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="Frame" Property="Opacity" Value=".45"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
+  <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Background" Value="#245CD8"/><Setter Property="BorderBrush" Value="#245CD8"/><Setter Property="Foreground" Value="White"/></Style>
+ </Window.Resources>
+ <Grid Margin="18">
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <StackPanel><TextBlock Text="IN_TOOL · COORD" FontSize="10" FontWeight="SemiBold" Foreground="#76879D"/><TextBlock Text="Нарезка спецификаций" FontSize="23" FontWeight="SemiBold" Margin="0,2,0,3"/><TextBlock Text="Разделение и размещение сегментов рядом на одном листе" Style="{StaticResource Hint}"/></StackPanel>
+   <Border Grid.Column="1" CornerRadius="13" Background="White" BorderBrush="#DCE2EB" BorderThickness="1" Padding="11,5" VerticalAlignment="Center"><TextBlock Text="Revit 2022.1+" Foreground="#53657E" FontSize="12"/></Border>
+  </Grid>
+  <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+   <Grid x:Name="Form"><Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="1*"/></Grid.ColumnDefinitions>
+    <Border Style="{StaticResource Card}" VerticalAlignment="Top"><StackPanel>
+     <TextBlock Text="01  ·  Спецификация и лист" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,13"/>
+     <TextBlock Text="Спецификация" Style="{StaticResource Caption}"/>
+     <TextBox x:Name="ScheduleSearch" ToolTip="Поиск по названию спецификации"/><ComboBox x:Name="Schedule" ToolTip="Выберите спецификацию"/>
+     <TextBlock Text="Лист назначения" Style="{StaticResource Caption}" Margin="0,12,0,4"/>
+     <TextBox x:Name="SheetSearch" ToolTip="Поиск по номеру или имени листа"/><ComboBox x:Name="Sheet" ToolTip="Выберите лист"/>
+     <Border Height="1" Background="#E5EAF1" Margin="0,16,0,12"/>
+     <TextBlock Text="02  ·  Основные надписи" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,12"/>
+     <TextBlock Text="Первая часть" Style="{StaticResource Caption}"/>
+     <TextBox x:Name="FirstSearch" ToolTip="Поиск семейства или типа"/><ComboBox x:Name="First"/>
+     <TextBlock Text="Остальные части" Style="{StaticResource Caption}" Margin="0,12,0,4"/>
+     <TextBox x:Name="NextSearch" ToolTip="Поиск семейства или типа"/><ComboBox x:Name="Next"/>
+     <TextBlock Text="Поиск фильтрует список под полем. Существующий тип рамки может быть заменён; другие размещения не затрагиваются." Style="{StaticResource Hint}" Margin="0,12,0,0"/>
+    </StackPanel></Border>
+    <StackPanel Grid.Column="2">
+     <Border Style="{StaticResource Card}"><StackPanel>
+      <DockPanel Margin="0,0,0,12"><Button x:Name="Reset" Content="Сбросить" DockPanel.Dock="Right" Padding="8,4"/><TextBlock Text="03  ·  Размеры (мм)" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/></DockPanel>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+       <StackPanel Margin="0,0,0,10"><TextBlock Text="Ширина / шаг рамки" Style="{StaticResource Caption}"/><TextBox x:Name="FrameWidth" Text="420"/></StackPanel>
+       <StackPanel Grid.Column="2" Margin="0,0,0,10"><TextBlock Text="Ширина таблицы" Style="{StaticResource Caption}"/><TextBox x:Name="TableWidth" Text="395"/></StackPanel>
+       <StackPanel Grid.Row="1" Margin="0,0,0,10"><TextBlock Text="Левый отступ" Style="{StaticResource Caption}"/><TextBox x:Name="LeftOffset" Text="20"/></StackPanel>
+       <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,10"><TextBlock Text="Верх от низа рамки" Style="{StaticResource Caption}"/><TextBox x:Name="TopOffset" Text="285"/></StackPanel>
+       <StackPanel Grid.Row="2"><TextBlock Text="Высота первой части" Style="{StaticResource Caption}"/><TextBox x:Name="FirstHeight" Text="215"/></StackPanel>
+       <StackPanel Grid.Row="2" Grid.Column="2"><TextBlock Text="Высота остальных" Style="{StaticResource Caption}"/><TextBox x:Name="NextHeight" Text="240"/></StackPanel>
+      </Grid>
+      <TextBlock Text="Ширина столбцов в Revit не меняется. Фактическая ширина должна соответствовать заданной." Style="{StaticResource Hint}" Margin="0,10,0,0"/>
+     </StackPanel></Border>
+     <Border Style="{StaticResource Card}" Margin="0,12,0,0"><StackPanel>
+      <TextBlock Text="04  ·  Схема размещения" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,5"/>
+      <TextBlock x:Name="GeometrySummary" Text="Шаг рамок: 420 мм • Зазор таблиц: 25 мм" Style="{StaticResource Hint}"/>
+      <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Center" Margin="0,8,0,0"><Canvas x:Name="Preview" Width="292" Height="148"/></Viewbox>
+      <TextBlock Text="Схема условная. Количество сегментов определяется Revit при нарезке." Style="{StaticResource Hint}"/>
+     </StackPanel></Border>
+    </StackPanel>
+   </Grid>
+  </ScrollViewer>
+  <Border Grid.Row="2" CornerRadius="9" Padding="12,10" Margin="0,12,0,0" Background="#FFFFFF" BorderBrush="#DCE2EB" BorderThickness="1">
+   <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <TextBlock x:Name="Status" Text="Выберите параметры" VerticalAlignment="Center" Foreground="#B45309" FontSize="12" Margin="0,0,14,0"/>
+    <Button x:Name="CloseButton" Grid.Column="1" Content="Отмена" Margin="0,0,8,0"/>
+    <Button x:Name="Run" Grid.Column="2" IsEnabled="False" Style="{StaticResource Primary}" Content="Нарезать и разместить"/>
+   </Grid>
+  </Border>
+ </Grid>
+</Window>

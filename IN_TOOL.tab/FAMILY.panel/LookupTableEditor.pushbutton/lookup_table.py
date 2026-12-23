@@ -95,6 +95,42 @@ def formula(table, result_header, default, keys, headers):
     return 'size_lookup("{}", "{}", {}, {})'.format(table, column, default.strip(), ', '.join(keys))
 
 
+def compose_header(name, kind, units, description=False):
+    name=(name or '').strip()
+    if description:
+        return name
+    parts=[name,(kind or '').strip(),(units or '').strip()]
+    if any(not p or '##' in p or '\n' in p or '\r' in p for p in parts):
+        raise ValueError('Укажите имя, тип и единицы без разделителей ##.')
+    header='##'.join(parts)
+    validate_headers(['',header])
+    return header
+
+
+def parse_lookup_formula(expression):
+    """Parse only direct size_lookup() formulas; keep nested default expression intact."""
+    text=(expression or '').strip()
+    if not text.lower().startswith('size_lookup(') or not text.endswith(')'):
+        raise ValueError('Поддерживается прямая формула size_lookup(...).')
+    text=text[text.index('(')+1:-1]
+    parts=[];start=0;depth=0;quoted=False
+    for i,c in enumerate(text):
+        if c=='"':quoted=not quoted
+        elif not quoted:
+            if c=='(':depth+=1
+            elif c==')':
+                depth-=1
+                if depth<0:raise ValueError('Неверные скобки в формуле.')
+            elif c==',' and depth==0:
+                parts.append(text[start:i].strip());start=i+1
+    parts.append(text[start:].strip())
+    if quoted or depth or len(parts)<4 or any(not v for v in parts):
+        raise ValueError('Не удалось разобрать аргументы size_lookup.')
+    if any(not x.startswith('"') or not x.endswith('"') or '"' in x[1:-1] for x in parts[:2]):
+        raise ValueError('Имя таблицы и столбца должны быть строками.')
+    return parts[0][1:-1],parts[1][1:-1],parts[2],parts[3:]
+
+
 def validate_headers(headers):
     if len(headers) < 2:
         raise ValueError('Нужны столбец описания и хотя бы один столбец данных')

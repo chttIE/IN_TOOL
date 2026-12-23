@@ -11,6 +11,17 @@ spec.loader.exec_module(m)
 
 
 class ScheduleSplitTests(unittest.TestCase):
+    def test_configurable_layout(self):
+        layout=m.LayoutSettings('500','450','25','300','200,5','250')
+        self.assertAlmostEqual(layout.frame_width,500*m.MM)
+        self.assertAlmostEqual(layout.gap_mm,50)
+        self.assertAlmostEqual(layout.first,200.5*m.MM)
+        self.assertEqual(layout.heights,(layout.first,layout.following))
+        for bad in ((420,410,20,285,215,240),(420,395,20,200,215,240),(420,395,20,285,'nan',240)):
+            with self.assertRaises(ValueError):m.LayoutSettings(*bad)
+        box=types.SimpleNamespace(Min=types.SimpleNamespace(X=0,Y=0),Max=types.SimpleNamespace(X=500*m.MM,Y=310*m.MM))
+        self.assertIs(m.frame_box(types.SimpleNamespace(get_BoundingBox=lambda s:box),None,layout),box)
+
     def test_padding_corrects_all_edges(self):
         box = types.SimpleNamespace(Min=types.SimpleNamespace(X=1, Y=2), Max=types.SimpleNamespace(X=3, Y=4))
         self.assertEqual(m.visible_bounds(box), (1 + m.PAD, 2 + m.PAD, 3 - m.PAD, 4 - m.PAD))
@@ -156,7 +167,7 @@ class ScheduleSplitTests(unittest.TestCase):
         db = types.SimpleNamespace(TransactionGroup=Tx, Transaction=Tx, TransactionStatus=types.SimpleNamespace(
             Started='started', Pending='pending', RolledBack='rolled', Committed='committed'),
             FilteredElementCollector=lambda *x: Collector(), BuiltInCategory=types.SimpleNamespace(OST_TitleBlocks=1), XYZ=lambda *x: x)
-        def box(frame, sheet):
+        def box(frame, sheet, settings=None):
             return types.SimpleNamespace(Min=types.SimpleNamespace(X=frame.x, Y=frame.y))
         def move(doc, db, obj, dx, dy):
             obj.x += dx; obj.y += dy
