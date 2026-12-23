@@ -9,6 +9,11 @@ spec.loader.exec_module(model)
 
 
 class ModelTests(unittest.TestCase):
+    def test_legacy_availability_class_is_generated(self):
+        manifest=(path.parent/'bundle.yaml').read_text(encoding='utf8')
+        self.assertIn('context: zero-doc', manifest)
+        self.assertIn('if not doc:', (path.parent/'script.py').read_text(encoding='utf8'))
+
     def test_structured_header_editor(self):
         self.assertEqual(model.compose_header(' Диаметр ','LENGTH','MILLIMETERS'),'Диаметр##LENGTH##MILLIMETERS')
         self.assertEqual(model.compose_header('Описание','','',True),'Описание')
