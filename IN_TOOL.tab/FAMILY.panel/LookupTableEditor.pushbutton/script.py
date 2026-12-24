@@ -16,9 +16,10 @@ from System.Windows.Input import Keyboard, Key, ModifierKeys
 from System.Windows.Media import Brushes, SolidColorBrush, Color
 from System.Windows.Controls import DataGridTextColumn, DataGridEditingUnit, DataGridLength
 from System.Windows.Data import Binding
-from Microsoft.Win32 import OpenFileDialog
+from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
 
 import lookup_table as model
+import lookup_excel as excel
 
 class SafeLoadOptions(DB.IFamilyLoadOptions):
     def __init__(self,target_name): self.target_name=target_name
@@ -266,36 +267,44 @@ class Editor(forms.WPFWindow):
     def import_path(self, path):
         try:
             self.commit_grid()
-            with open(path, 'rb') as stream: headers, rows, _, _ = model.parse_csv(stream.read())
+            with open(path, 'rb') as stream: data = stream.read()
+            if os.path.splitext(path)[1].lower() == '.xlsx':
+                headers, rows = excel.parse_xlsx(data, self.headers)
+            else:
+                headers, rows, _, _ = model.parse_csv(data, self.headers)
             model.validate_import(self.name, self.headers, path, headers)
             sources = model.align_rows(self.baseline, rows)
             if self.raw_rows() != self.baseline and MessageBox.Show('Заменить текущий черновик импортированными данными?', 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return False
-            self.set_rows(rows, sources); self.notify('CSV загружен в черновик.'); return True
+            self.set_rows(rows, sources); self.notify('Файл загружен в черновик.'); return True
         except Exception as error: self.error(error); return False
 
     def import_csv(self, sender, args):
         if not self.name: return
         try: self.commit_grid()
         except Exception as error: self.error(error); return
-        dialog = OpenFileDialog(); dialog.Filter = 'CSV (*.csv)|*.csv'
+        dialog = OpenFileDialog(); dialog.Filter = 'Excel и CSV (*.xlsx;*.csv)|*.xlsx;*.csv|Excel (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv'
         if dialog.ShowDialog(): self.import_path(dialog.FileName)
 
     def export_csv(self, sender, args):
         if not self.name: return
         try:
             self.commit_grid()
-            from System.Windows.Forms import FolderBrowserDialog, DialogResult
-            dialog = FolderBrowserDialog()
-            if dialog.ShowDialog() != DialogResult.OK: return
-            path = os.path.join(dialog.SelectedPath, model.table_name(self.name) + '.csv')
-            if os.path.exists(path) and MessageBox.Show('Заменить существующий файл?', 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return
-            data = model.encode_csv(self.headers, self.raw_rows(), self.delimiter, self.encoding)
+            dialog = SaveFileDialog()
+            dialog.Filter = 'Excel (*.xlsx)|*.xlsx|CSV Revit (*.csv)|*.csv'
+            dialog.FileName = model.table_name(self.name)
+            dialog.DefaultExt = '.xlsx'; dialog.AddExtension = True; dialog.OverwritePrompt = True
+            if not dialog.ShowDialog(): return
+            path = dialog.FileName
+            model.validate_import(self.name, self.headers, path, self.headers)
+            is_excel = os.path.splitext(path)[1].lower() == '.xlsx'
+            data = excel.encode_xlsx(self.headers, self.raw_rows()) if is_excel else model.encode_csv(self.headers, self.raw_rows(), self.delimiter, self.encoding)
             with open(path, 'wb') as stream: stream.write(data)
             self.notify('Сохранено: ' + path)
-            try:
-                from System.Diagnostics import Process, ProcessStartInfo
-                info = ProcessStartInfo('excel.exe', '"' + path + '"'); info.UseShellExecute = True; Process.Start(info)
-            except Exception as error: self.notify('Сохранено: {}. Excel не запущен: {}'.format(path, error), True)
+            if is_excel:
+                try:
+                    from System.Diagnostics import Process, ProcessStartInfo
+                    info = ProcessStartInfo('excel.exe', '"' + path + '"'); info.UseShellExecute = True; Process.Start(info)
+                except Exception as error: self.notify('Сохранено: {}. Excel не запущен: {}'.format(path, error), True)
         except Exception as error: self.error(error)
 
     def do_apply(self):

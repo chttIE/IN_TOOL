@@ -24,30 +24,68 @@ def table_name(name):
 def decode_csv(data):
     if data.startswith(b'\xef\xbb\xbf'):
         return data[3:].decode('utf-8'), 'utf-8-sig'
+    if data.startswith(b'\xff\xfe') or data.startswith(b'\xfe\xff'):
+        return data.decode('utf-16'), 'utf-16'
     try:
         return data.decode('utf-8'), 'utf-8'
     except UnicodeDecodeError:
         return data.decode('cp1251'), 'cp1251'
 
 
-def parse_csv(data):
-    text, encoding = decode_csv(data)
-    try:
-        dialect = csv.Sniffer().sniff(text[:4096], delimiters=',;\t|:')
-        delimiter = dialect.delimiter
-    except csv.Error:
-        delimiter = ','
+def _csv_reader(text, delimiter):
     if PY2:
-        rows = [[cell.decode('utf-8') for cell in row] for row in
-                csv.reader(text.encode('utf-8').splitlines(True), delimiter=str(delimiter), strict=True)]
+        return csv.reader(text.encode('utf-8').splitlines(True), delimiter=str(delimiter), strict=True)
+    return csv.reader(io.StringIO(text, newline=''), delimiter=delimiter, strict=True)
+
+
+def _decoded_row(row):
+    return [cell.decode('utf-8') for cell in row] if PY2 else row
+
+
+def parse_csv(data, expected_headers=None):
+    text, encoding = decode_csv(data)
+    # The header, not the values (which can contain decimal commas), identifies
+    # the separator of a Revit lookup table.
+    candidates = []
+    for separator in (',', ';', '\t', '|', ':'):
+        try:
+            header = next((_decoded_row(row) for row in _csv_reader(text, separator) if row), [])
+            if expected_headers is not None and header == list(expected_headers):
+                candidates = [separator]
+                break
+            if len(header) > 1 and all(len(cell.split('##')) == 3 for cell in header[1:]):
+                candidates.append(separator)
+        except csv.Error:
+            continue
+    if len(candidates) == 1:
+        delimiter = candidates[0]
+    elif len(candidates) > 1:
+        raise ValueError('Неоднозначный разделитель CSV. Проверьте заголовки.')
     else:
-        rows = list(csv.reader(io.StringIO(text, newline=''), delimiter=delimiter, strict=True))
-    if not rows or not rows[0] or not any(rows[0]):
+        try:
+            delimiter = csv.Sniffer().sniff(text[:4096], delimiters=',;\t|:').delimiter
+        except csv.Error:
+            delimiter = ','
+    reader = _csv_reader(text, delimiter)
+    headers = None
+    rows = []
+    for raw in reader:
+        if not raw:  # a physical blank line is not a row with empty fields
+            continue
+        row = _decoded_row(raw)
+        if headers is None:
+            headers = row
+            if not any(headers):
+                raise ValueError('CSV не содержит заголовков')
+            continue
+        if len(row) != len(headers):
+            raise ValueError('CSV: строка {} (конец записи), ожидалось {} столбцов, найдено {}. '
+                             'Разделитель: {!r}. Проверьте кавычки, лишние разделители и пропущенные ячейки.'.format(
+                                 reader.line_num, len(headers), len(row), delimiter))
+        rows.append(row)
+    if headers is None:
         raise ValueError('CSV не содержит заголовков')
-    width = len(rows[0])
-    if any(len(row) != width for row in rows):
-        raise ValueError('Число полей в строках CSV различается')
-    return rows[0], rows[1:], delimiter, encoding
+    return headers, rows, delimiter, encoding
 
 
 def encode_csv(headers, rows, delimiter=',', encoding='utf-8'):
@@ -84,10 +122,10 @@ def cell_changes(baseline, rows, sources):
 
 def validate_import(name, headers, filename, imported_headers):
     stem, extension = ntpath.splitext(ntpath.basename(filename))
-    if extension.lower() != '.csv' or stem.lower() != name.lower():
-        raise ValueError('Имя CSV должно совпадать с именем таблицы')
+    if extension.lower() not in ('.csv', '.xlsx') or stem.lower() != name.lower():
+        raise ValueError('Имя файла должно совпадать с именем таблицы')
     if list(headers) != list(imported_headers):
-        raise ValueError('Заголовки CSV должны точно совпадать с таблицей')
+        raise ValueError('Заголовки файла должны точно совпадать с таблицей')
 
 
 def validate_headers(headers):

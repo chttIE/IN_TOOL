@@ -1,11 +1,16 @@
 import importlib.util
 import pathlib
 import unittest
+import io
+import zipfile
 
 path = pathlib.Path(__file__).parents[1] / 'IN_TOOL.tab/FAMILY.panel/LookupTableEditor.pushbutton/lookup_table.py'
 spec = importlib.util.spec_from_file_location('lookup_table', path)
 model = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(model)
+excel_spec = importlib.util.spec_from_file_location('lookup_excel', path.parent/'lookup_excel.py')
+excel = importlib.util.module_from_spec(excel_spec)
+excel_spec.loader.exec_module(excel)
 
 
 class ModelTests(unittest.TestCase):
@@ -53,6 +58,63 @@ class ModelTests(unittest.TestCase):
         for name in ('../bad', 'CON', 'a:b', 'name.'):
             with self.assertRaises(ValueError):
                 model.table_name(name)
+
+    def test_blank_lines_and_precise_mismatch(self):
+        raw = b',ND##length##inches,V##other##\r\n1,2,x\r\n\r\n3,4,y\r\n\r\n'
+        self.assertEqual(model.parse_csv(raw)[1], [['1','2','x'],['3','4','y']])
+        with self.assertRaisesRegex(ValueError, 'строка 3.*3 столбцов.*2'):
+            model.parse_csv(b',A##NUMBER##GENERAL,B##NUMBER##GENERAL\r\nx,1,2\r\ny,3\r\n')
+        self.assertEqual(model.parse_csv(b',A##NUMBER##GENERAL\r\n,\r\n')[1], [['','']])
+
+    def test_schema_beats_sniffer_and_utf16(self):
+        raw = ';D##length##millimeters;X##other##\r\n;1,2;"a,b"\r\n;3,4;text\r\n'
+        headers, rows, delimiter, encoding = model.parse_csv(raw.encode('utf-16'))
+        self.assertEqual((delimiter,encoding), (';','utf-16'))
+        self.assertEqual(rows,[['','1,2','a,b'],['','3,4','text']])
+
+    def test_excel_roundtrip_text_and_wide_schema(self):
+        headers = [''] + ['C{}##OTHER##'.format(i) for i in range(31)]
+        values = ['001', '01/02', '1,25', '1.25', '=2+3', 'труба', 'foo\nbar\r', '_x0041_', '', '  x  ']
+        rows = [values+['']*(len(headers)-len(values)), ['']*len(headers)]
+        blob = excel.encode_xlsx(headers,rows)
+        self.assertEqual(excel.parse_xlsx(blob,headers), (headers,rows))
+        with zipfile.ZipFile(io.BytesIO(blob)) as z:
+            sheet = z.read('xl/worksheets/sheet1.xml')
+            self.assertIn(b'inlineStr',sheet)
+            self.assertIn(b'AF2',sheet)
+            self.assertIn(b'numFmtId="49"',z.read('xl/styles.xml'))
+        model.validate_import('Lookup',headers,'Lookup.xlsx',headers)
+
+    def test_excel_shared_strings_and_missing_cells(self):
+        headers=['','Size##NUMBER##GENERAL','Note##OTHER##']
+        template=excel.encode_xlsx(headers,[['','1','old']])
+        output=io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(template)) as src, zipfile.ZipFile(output,'w') as dst:
+            for name in src.namelist():
+                if name != 'xl/worksheets/sheet1.xml': dst.writestr(name,src.read(name))
+            dst.writestr('xl/worksheets/sheet1.xml', ('<worksheet xmlns="'+excel.S+'"><sheetData><row r="1"><c r="B1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row><row r="2"><c r="B2"><v>2.5</v></c></row></sheetData></worksheet>').encode())
+            dst.writestr('xl/sharedStrings.xml', ('<sst xmlns="'+excel.S+'"><si><t>Size##NUMBER##GENERAL</t></si><si><t>Note##OTHER##</t></si></sst>').encode())
+        self.assertEqual(excel.parse_xlsx(output.getvalue(),headers),(headers,[['','2.5','']]))
+
+    def test_excel_reject_extra_columns_and_formula(self):
+        headers=['','Value##NUMBER##GENERAL']
+        for other in (b'<c r="C2" t="inlineStr"><is><t>unexpected</t></is></c>',b'<c r="B2"><f>1+2</f><v>3</v></c>'):
+            source=excel.encode_xlsx(headers,[['','1']])
+            result=io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(source)) as src, zipfile.ZipFile(result,'w') as dst:
+                for name in src.namelist():
+                    data=src.read(name)
+                    if name=='xl/worksheets/sheet1.xml':
+                        import xml.etree.ElementTree as ET
+                        root=ET.fromstring(data)
+                        row=root.find(excel.q('sheetData'))[1]
+                        element=ET.fromstring(other)
+                        for elem in element.iter(): elem.tag=excel.q(elem.tag)
+                        row.append(element)
+                        data=ET.tostring(root)
+                    dst.writestr(name,data)
+            with self.assertRaises(ValueError):
+                excel.parse_xlsx(result.getvalue(),headers)
 
     def test_alignment_and_changes(self):
         baseline = [['a'], ['b'], ['b'], ['c']]
