@@ -198,13 +198,14 @@ def find_replace_hits(rows, query, replacement='', match_case=False, whole_cell=
         pattern = r'\A' + pattern + r'\Z'
     expression = re.compile(pattern, re.UNICODE | (0 if match_case else re.IGNORECASE))
     result = []
-    for r, row in enumerate(rows):
-        for c, value in enumerate(row):
-            if scope is not None and (r,c) not in scope:
-                continue
+    cells = ((r,c) for r,row in enumerate(rows) for c in range(len(row))) if scope is None else iter(sorted(scope))
+    for r,c in cells:
+        if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+            continue
+        value = rows[r][c]
+        if expression.search(value) is not None:
             changed, count = expression.subn(lambda match: replacement, value)
-            if count:
-                result.append((r,c,changed,count))
+            result.append((r,c,changed,count))
     return result
 
 

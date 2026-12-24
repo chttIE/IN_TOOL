@@ -189,6 +189,16 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.next_match(hits,(1,0)),hits[0])
         self.assertEqual(rows[0][0],'Труба, труба')
 
+    def test_large_lookup_replacement_12481_rows(self):
+        rows=[['BWM-{}'.format(i) if i<8320 else 'OTHER-{}'.format(i)]+['123.000000']*11 for i in range(12481)]
+        hits=model.find_replace_hits(rows,'BWM','BWM3L')
+        self.assertEqual(len(hits),8320)
+        self.assertEqual(hits[0],(0,0,'BWM3L-0',1))
+        self.assertEqual(hits[-1],(8319,0,'BWM3L-8319',1))
+        self.assertEqual(model.find_replace_hits(rows,'BWM','new',scope={(8000,0),(8320,0),(20000,0)}),
+                         [(8000,0,'new-8000',1)])
+        self.assertEqual(rows[8319][0],'BWM-8319')
+
     def test_find_replace_only_draft_cells(self):
         rows=[['ABA','a ba'],['aba','aba']]
         hits=model.find_replace_hits(rows,'aba','aba')

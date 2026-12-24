@@ -9,17 +9,37 @@ from pyrevit import DB, forms, revit
 import clr
 clr.AddReference('System.Data')
 clr.AddReference('System.Windows.Forms')
-from System import String
+from System import String, Array, Object, Action
 from System.Data import DataTable, DataRowState
 from System.Windows import MessageBox, MessageBoxButton, MessageBoxResult, Visibility, SystemParameters
 from System.Windows.Input import Keyboard, Key, ModifierKeys
 from System.Windows.Media import Brushes, SolidColorBrush, Color
 from System.Windows.Controls import DataGridTextColumn, DataGridEditingUnit, DataGridLength
 from System.Windows.Data import Binding
+from System.Windows.Threading import DispatcherPriority
 from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
 
 import lookup_table as model
 import lookup_excel as excel
+
+def show_work(window, message, done=None, total=None):
+    window._busy_work = True
+    window.WorkBox.Visibility = Visibility.Visible
+    window.WorkText.Text = (message if total is None else '{}: {} / {}'.format(message, done, total))
+    window.WorkProgress.IsIndeterminate = total is None
+    if total is not None:
+        window.WorkProgress.Maximum = max(1,total)
+        window.WorkProgress.Value = done
+    # Revit API stays on its UI thread. Render the stage without pumping
+    # input, so a second operation cannot interrupt an active transaction.
+    window.Dispatcher.Invoke(DispatcherPriority.Render, Action(lambda: None))
+
+
+def hide_work(window):
+    window._busy_work = False
+    window.WorkProgress.IsIndeterminate = False
+    window.WorkBox.Visibility = Visibility.Collapsed
+
 
 class SafeLoadOptions(DB.IFamilyLoadOptions):
     def __init__(self,target_name): self.target_name=target_name
@@ -125,34 +145,48 @@ class Editor(forms.WPFWindow):
         if not self.Grid.CommitEdit(DataGridEditingUnit.Cell, True) or not self.Grid.CommitEdit(DataGridEditingUnit.Row, True):
             raise ValueError('Завершите редактирование ячейки и строки.')
 
+    def active_rows(self):
+        return [r for r in self.data.Rows if r.RowState != DataRowState.Deleted] if self.data is not None else []
+
+    def row_values(self, row):
+        # C0, Changed0, C1, Changed1, ... __source. One CLR crossing per row.
+        return [unicode(value) for value in row.ItemArray[:-1:2]]
+
     def raw_rows(self):
-        return [[unicode(row['C{}'.format(i)]) for i in range(len(self.headers))] for row in self.data.Rows if row.RowState != DataRowState.Deleted] if self.data is not None else []
+        return [self.row_values(row) for row in self.active_rows()]
 
     def dirty(self):
         self.commit_grid()
         return self.name is not None and self.raw_rows() != self.baseline
 
-    def update_status(self, sender=None, args=None):
+    def update_status(self, sender=None, args=None, known_rows=None, known_sources=None, flags_ready=False):
         if self._updating: return
         loaded = self.name is not None
-        rows = self.raw_rows()
         if loaded:
-            active = [row for row in self.data.Rows if row.RowState != DataRowState.Deleted]
-            if rows == self.baseline:
+            active = self.active_rows()
+            rows = known_rows if known_rows is not None else [self.row_values(row) for row in active]
+            sources = known_sources if known_sources is not None else [int(row[len(self.headers)*2]) for row in active]
+            changed = rows != self.baseline
+            if not changed and sources != list(range(len(rows))):
+                sources = list(range(len(rows)))
+                flags_ready = False
+            if not flags_ready:
                 self._updating = True
                 try:
-                    for i, row in enumerate(active):
-                        if int(row['__source']) != i: row['__source'] = i
+                    for row, values, source in zip(active, rows, sources):
+                        data = row.ItemArray
+                        modified = False
+                        if int(data[-1]) != source:
+                            data[-1] = source; modified = True
+                        old = self.baseline[source] if source >= 0 else None
+                        for i, value in enumerate(values):
+                            flag = old is None or value != old[i]
+                            if data[2*i+1] != flag:
+                                data[2*i+1] = flag; modified = True
+                        if modified:
+                            row.ItemArray = data
                 finally: self._updating = False
-            sources = [int(row['__source']) for row in active]
-            changes = model.cell_changes(self.baseline, rows, sources)
-            self._updating = True
-            try:
-                for row, flags in zip(active, changes):
-                    for i, flag in enumerate(flags): row['Changed{}'.format(i)] = bool(flag)
-            finally: self._updating = False
             deleted = len(self.baseline) - len(set(x for x in sources if x >= 0))
-            changed = rows != self.baseline
             self.Status.Text = 'Таблица: {} · удалено исходных строк: {}'.format(self.name, deleted)
             self.TableState.Text = 'Строк: {} · Столбцов: {}{}'.format(len(rows), len(self.headers), ' · есть изменения' if changed else '')
         else:
@@ -182,16 +216,17 @@ class Editor(forms.WPFWindow):
                 self._finishing_cell = False
         self.Dispatcher.BeginInvoke(DispatcherPriority.Background, Action(finish))
 
-    def set_rows(self, rows, sources):
+    def set_rows(self, rows, sources, progress=None):
         from System import Boolean, Int32
         from System.Windows import Style, Setter, DataTrigger, Trigger, Thickness
         from System.Windows.Controls import DataGridCell
         self._updating = True
         try:
+            self.Grid.ItemsSource = None
             self.data = DataTable(); self.Grid.Columns.Clear()
             for i, header in enumerate(self.headers):
                 key = 'C{}'.format(i); self.data.Columns.Add(key, String)
-                self.data.Columns.Add('Changed{}'.format(i), Boolean)
+                self.data.Columns.Add('Changed{}'.format(i), Boolean).DefaultValue = False
                 col = DataGridTextColumn(); col.Header = header.split('##', 1)[0] or 'Описание'; col.Binding = Binding('[' + key + ']'); col.Width = DataGridLength(180)
                 style = Style(DataGridCell); style.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.Transparent))
                 trigger = DataTrigger(); trigger.Binding = Binding('[Changed{}]'.format(i)); trigger.Value = True
@@ -200,15 +235,24 @@ class Editor(forms.WPFWindow):
                 selected.Setters.Add(Setter(DataGridCell.BorderBrushProperty, Brushes.DodgerBlue)); selected.Setters.Add(Setter(DataGridCell.BorderThicknessProperty, Thickness(2))); style.Triggers.Add(selected)
                 col.CellStyle = style; self.Grid.Columns.Add(col)
             self.data.Columns.Add('__source', Int32)
-            for values, source in zip(rows, sources):
-                row = self.data.NewRow()
-                for i, value in enumerate(values): row['C{}'.format(i)] = value
-                row['__source'] = -1 if source is None else source
-                self.data.Rows.Add(row)
+            sources = list(range(len(rows))) if rows == self.baseline else [-1 if x is None else x for x in sources]
+            self.data.BeginLoadData()
+            try:
+                for index, (values, source) in enumerate(zip(rows, sources)):
+                    old = self.baseline[source] if source >= 0 else None
+                    fields = []
+                    for i,value in enumerate(values):
+                        fields.extend((value,old is None or value != old[i]))
+                    fields.append(source)
+                    self.data.Rows.Add(Array[Object](fields))
+                    if progress and ((index+1) % 512 == 0 or index+1 == len(rows)):
+                        progress('Заполнение таблицы',index+1,len(rows))
+            finally:
+                self.data.EndLoadData()
             self.Grid.ItemsSource = self.data.DefaultView
             self.data.RowChanged += self.update_status
         finally: self._updating = False
-        self.update_status()
+        self.update_status(known_rows=rows, known_sources=sources, flags_ready=True)
 
     def load_table(self, name):
         if not self.doc or not self.may_leave(): return False
@@ -217,13 +261,16 @@ class Editor(forms.WPFWindow):
             manager = self.manager()
             if not manager or not manager.HasSizeTable(name): raise ValueError('Таблица больше не доступна.')
             folder = tempfile.mkdtemp(); path = os.path.join(folder, model.table_name(name) + '.csv')
+            show_work(self,'Получение таблицы из Revit…')
             if not manager.ExportSizeTable(name, path): raise ValueError('Не удалось экспортировать таблицу.')
+            show_work(self,'Чтение CSV и проверка структуры…')
             with open(path, 'rb') as stream: headers, rows, delimiter, encoding, recovered = model.read_revit_csv(stream.read(), manager, name)
             self.name = name; self.headers = list(headers); self.delimiter = delimiter; self.encoding = encoding; self.recovered = recovered
-            self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))))
+            self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))), lambda m,d,t: show_work(self,m,d,t))
             self.notify('Таблица открыта. Границы ячеек подтверждены Revit API.' if recovered else 'Таблица открыта.'); return True
         except Exception as error: self.error(error); return False
         finally:
+            hide_work(self)
             if folder: shutil.rmtree(folder, ignore_errors=True)
 
     def may_leave(self):
@@ -234,6 +281,7 @@ class Editor(forms.WPFWindow):
         return False if answer == MessageBoxResult.Cancel else self.do_apply() if answer == MessageBoxResult.Yes else True
 
     def on_closing(self, sender, args):
+        if getattr(self,'_busy_work',False): args.Cancel = True; return
         if not self.may_leave(): args.Cancel = True; return
         if self.owns_family and self.doc:
             try:
@@ -266,17 +314,19 @@ class Editor(forms.WPFWindow):
 
     def import_path(self, path):
         try:
-            self.commit_grid()
+            self.commit_grid(); show_work(self,'Чтение файла…')
             with open(path, 'rb') as stream: data = stream.read()
             if os.path.splitext(path)[1].lower() == '.xlsx':
                 headers, rows = excel.parse_xlsx(data, self.headers)
             else:
                 headers, rows, _, _ = model.parse_csv(data, self.headers)
             model.validate_import(self.name, self.headers, path, headers)
+            show_work(self,'Сравнение с исходной таблицей…')
             sources = model.align_rows(self.baseline, rows)
             if self.raw_rows() != self.baseline and MessageBox.Show('Заменить текущий черновик импортированными данными?', 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return False
-            self.set_rows(rows, sources); self.notify('Файл загружен в черновик.'); return True
+            self.set_rows(rows, sources, lambda m,d,t: show_work(self,m,d,t)); self.notify('Файл загружен в черновик.'); return True
         except Exception as error: self.error(error); return False
+        finally: hide_work(self)
 
     def import_csv(self, sender, args):
         if not self.name: return
@@ -297,6 +347,7 @@ class Editor(forms.WPFWindow):
             path = dialog.FileName
             model.validate_import(self.name, self.headers, path, self.headers)
             is_excel = os.path.splitext(path)[1].lower() == '.xlsx'
+            show_work(self,'Подготовка файла…')
             rows = self.raw_rows()
             if is_excel:
                 data = excel.encode_xlsx(self.headers, rows)
@@ -311,6 +362,7 @@ class Editor(forms.WPFWindow):
                     info = ProcessStartInfo('excel.exe', '"' + path + '"'); info.UseShellExecute = True; Process.Start(info)
                 except Exception as error: self.notify('Сохранено: {}. Excel не запущен: {}'.format(path, error), True)
         except Exception as error: self.error(error)
+        finally: hide_work(self)
 
     def do_apply(self):
         if not self.name: return False
@@ -318,6 +370,7 @@ class Editor(forms.WPFWindow):
         try:
             self.commit_grid(); manager = self.manager()
             if not manager or not manager.HasSizeTable(self.name): raise ValueError('Таблица больше не доступна.')
+            show_work(self,'Подготовка таблицы…')
             model.validate_headers(self.headers); rows = self.raw_rows()
             if rows == self.baseline:
                 self.notify('Изменений нет.'); return True
@@ -327,17 +380,44 @@ class Editor(forms.WPFWindow):
             with open(path, 'wb') as stream: stream.write(data)
             verify = None
             if self.recovered:
-                verify = lambda imported: model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows)
+                def verify(imported):
+                    show_work(self,'Контрольный экспорт Revit…')
+                    model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows)
+            show_work(self,'Импорт таблицы в Revit…')
             model.apply_table(self.doc, DB, self.name, path, verify)
-            if self.project and self.doc.LoadFamily(self.project, SafeLoadOptions(self.doc.OwnerFamily.Name)) is None:
-                raise ValueError('Revit не подтвердил загрузку семейства в проект. Повторите применение.')
-            self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))))
+            if self.project:
+                show_work(self,'Загрузка семейства в проект…')
+                if self.doc.LoadFamily(self.project, SafeLoadOptions(self.doc.OwnerFamily.Name)) is None:
+                    raise ValueError('Revit не подтвердил загрузку семейства в проект. Повторите применение.')
+            show_work(self,'Обновление состояния таблицы…')
+            self.mark_applied(rows)
             self.notify('Таблица применена.'); return True
         except Exception as error: self.error(error); return False
         finally:
+            hide_work(self)
             if folder: shutil.rmtree(folder, ignore_errors=True)
 
     def apply(self, sender, args): self.do_apply()
+
+    def mark_applied(self, rows):
+        self.baseline = [list(row) for row in rows]
+        if len(rows) < 64:
+            self.update_status(known_rows=rows)
+            return
+        position = self.current_position()
+        self.Grid.ItemsSource = None
+        try:
+            self.data.BeginLoadData()
+            try:
+                self.update_status(known_rows=rows)
+            finally:
+                self._updating = True
+                try: self.data.EndLoadData()
+                finally: self._updating = False
+        finally:
+            self.Grid.ItemsSource = self.data.DefaultView
+        if position[0] >= 0 and position[1] >= 0:
+            self.focus_cell(*position)
 
     def current_position(self):
         cell = self.Grid.CurrentCell
@@ -353,21 +433,56 @@ class Editor(forms.WPFWindow):
         self.Grid.SelectedCells.Clear(); self.Grid.SelectedCells.Add(cell)
         self.Grid.ScrollIntoView(item, col)
 
-    def replace_cells(self, hits):
-        # Keep each row's original identity and update highlighting once,
-        # not for every cell in large tables.
+    def replace_cells(self, hits, snapshot=None, progress=None):
+        rows = snapshot if snapshot is not None else self.raw_rows()
+        active = self.active_rows()
+        sources = [int(row[len(self.headers)*2]) for row in active]
+        grouped = {}
+        for r,c,value,_ in hits:
+            if rows[r][c] != value:
+                grouped.setdefault(r,[]).append((c,value))
+        total = sum(len(items) for items in grouped.values())
+        if not total:
+            return 0
         changed = 0
+        position = self.current_position()
+        bulk = total >= 64
+        if progress: progress('Замена ячеек',0,total)
         self._updating = True
+        completed = False; began = False
         try:
-            for r, c, value, _ in hits:
-                row = self.Grid.Items[r].Row
-                key = 'C{}'.format(c)
-                if unicode(row[key]) != value:
-                    row[key] = value
-                    changed += 1
+            if bulk:
+                self.Grid.ItemsSource = None
+                self.data.BeginLoadData(); began = True
+            try:
+                for r, changes in sorted(grouped.items()):
+                    row = active[r]
+                    data = row.ItemArray
+                    source = sources[r]
+                    old = self.baseline[source] if source >= 0 else None
+                    for c,value in changes:
+                        data[2*c] = value
+                        data[2*c+1] = old is None or value != old[c]
+                    row.ItemArray = data
+                    for c,value in changes:
+                        rows[r][c] = value
+                    previous = changed; changed += len(changes)
+                    if progress and (changed == total or changed//512 != previous//512):
+                        progress('Замена ячеек',changed,total)
+            finally:
+                if began: self.data.EndLoadData()
+            completed = True
         finally:
-            self._updating = False
-            self.update_status()
+            try:
+                if bulk: self.Grid.ItemsSource = self.data.DefaultView
+            finally:
+                self._updating = False
+            if completed:
+                self.update_status(known_rows=rows, known_sources=sources, flags_ready=True)
+            else:
+                self.update_status()
+            if bulk and position[0] >= 0 and position[1] >= 0:
+                self.focus_cell(*position)
         return changed
 
     def open_replace(self, sender, args):
@@ -391,6 +506,7 @@ class Editor(forms.WPFWindow):
         except Exception as error: self.error(error)
 
     def on_key_down(self, sender, args):
+        if getattr(self,'_busy_work',False): args.Handled = True; return
         if Keyboard.Modifiers == ModifierKeys.Control:
             if args.Key == Key.F: self.SearchBox.Focus(); args.Handled = True
             elif args.Key == Key.H: self.open_replace(sender, args); args.Handled = True
@@ -407,6 +523,7 @@ class ReplaceDialog(forms.WPFWindow):
         self.editor = editor
         self.Owner = editor
         self._ready = False
+        self.rows = editor.raw_rows()
         # The selection scope is a snapshot: navigation in the dialog must
         # not silently narrow a multi-cell selection to the current match.
         current = editor.current_position()
@@ -436,7 +553,7 @@ class ReplaceDialog(forms.WPFWindow):
         self.Query.SelectAll()
 
     def hits(self):
-        rows = self.editor.raw_rows()
+        rows = self.rows
         scope = None
         if self.Scope.SelectedItem == 'Текущий столбец':
             scope = set((r,self.column) for r in range(len(rows)))
@@ -466,12 +583,13 @@ class ReplaceDialog(forms.WPFWindow):
         hit = model.next_match(hits, self.editor.current_position(), include_current=True)
         if hit is None: return
         try:
-            changed = self.editor.replace_cells([hit])
+            changed = self.editor.replace_cells([hit], self.rows)
             hits = self.refresh()
             next_hit = model.next_match(hits, hit[:2])
             self.editor.focus_cell(*(next_hit[:2] if next_hit else hit[:2]))
             self.Result.Text += ' • заменено ячеек: {}'.format(changed)
         except Exception as error:
+            self.rows = self.editor.raw_rows()
             self.Result.Text = unicode(error)
 
     def replace_all(self, sender, args):
@@ -482,14 +600,18 @@ class ReplaceDialog(forms.WPFWindow):
         if MessageBox.Show(self, prompt, 'Заменить все', MessageBoxButton.YesNo) != MessageBoxResult.Yes:
             return
         try:
-            changed = self.editor.replace_cells(hits)
+            changed = self.editor.replace_cells(hits, self.rows, lambda m,d,t: show_work(self,m,d,t))
             self.refresh()
             self.Result.Text = 'Заменено ячеек: {}'.format(changed)
             self.editor.notify('Заменено ячеек: {}. Проверьте черновик перед применением.'.format(changed))
         except Exception as error:
+            self.rows = self.editor.raw_rows()
             self.Result.Text = unicode(error)
+        finally:
+            hide_work(self)
 
     def close_dialog(self, sender, args):
+        if getattr(self,'_busy_work',False): args.Cancel=True; return
         self.editor.SearchBox.Text = self.Query.Text
 
 
