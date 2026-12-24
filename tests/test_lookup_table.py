@@ -174,6 +174,28 @@ class ModelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 model.safe_revit_separator(h,[['x','1','a,b;c:d|e']],',')
 
+    def test_find_replace_literal_case_whole_and_scope(self):
+        rows=[['Труба, труба','ТРУБА'],['Труба','a.b'],['aXb','a.b a.b']]
+        hits=model.find_replace_hits(rows,'труба','деталь')
+        self.assertEqual(hits,[(0,0,'деталь, деталь',2),(0,1,'деталь',1),(1,0,'деталь',1)])
+        self.assertEqual(model.find_replace_hits(rows,'Труба','X',match_case=True),[(0,0,'X, труба',1),(1,0,'X',1)])
+        self.assertEqual(model.find_replace_hits(rows,'труба','X',whole_cell=True),[(0,1,'X',1),(1,0,'X',1)])
+        self.assertEqual(model.find_replace_hits(rows,'a.b',r'\1',scope={(2,1)}),[(2,1,r'\1 \1',2)])
+        self.assertEqual(model.find_replace_hits(rows,'a.b','',whole_cell=True),[(1,1,'',1)])
+        self.assertFalse(model.find_replace_hits(rows,'','X'))
+        self.assertFalse(model.find_replace_hits(rows,'a.b','X',scope=set()))
+        self.assertEqual(model.next_match(hits,(0,0)),hits[1])
+        self.assertEqual(model.next_match(hits,(0,0),include_current=True),hits[0])
+        self.assertEqual(model.next_match(hits,(1,0)),hits[0])
+        self.assertEqual(rows[0][0],'Труба, труба')
+
+    def test_find_replace_only_draft_cells(self):
+        rows=[['ABA','a ba'],['aba','aba']]
+        hits=model.find_replace_hits(rows,'aba','aba')
+        self.assertEqual(hits,[(0,0,'aba',1),(1,0,'aba',1),(1,1,'aba',1)])
+        self.assertEqual(model.find_replace_hits(rows,'aba','aba',match_case=True),[(1,0,'aba',1),(1,1,'aba',1)])
+        self.assertEqual(model.next_match([],(-1,-1)),None)
+
     def test_alignment_and_changes(self):
         baseline = [['a'], ['b'], ['b'], ['c']]
         rows = [['a'], ['new'], ['b'], ['c'], ['tail']]

@@ -1,42 +1,51 @@
 # -*- coding: utf-8 -*-
-from xml.sax.saxutils import escape
 import sys
-from pyrevit import script
+from pyrevit import forms
 from pyrevit.coreutils import envvars, git
 from pyrevit.loader import sessionmgr
 import System
 import updater
 
-output = script.get_output()
-
-def show(label, value):
-    if value is not None:
-        output.print_html(u'<p><b>{}</b> {}</p>'.format(escape(label), escape(unicode(value))))
-
+progress = []
+result = {}
+reload_status = None
+warning = False
 try:
     root = updater.extension_root(__file__)
-    show(u'Каталог:', root)
-    result = updater.update(updater.GitBackend(git.libgit, System, root), lambda text: show(u'Состояние:', text))
-    show(u'Ветка:', result.get('branch'))
-    show(u'Удалённый репозиторий:', result.get('remote'))
-    show(u'Было:', result.get('old'))
-    show(u'Получено:', result.get('new'))
+    result = updater.update(updater.GitBackend(git.libgit, System, root), progress.append)
     if result['status'] == 'error':
-        show(u'Ошибка:', result.get('error'))
-        show(u'Текущий HEAD:', result.get('actual'))
+        warning = True
+        message = u'Не удалось обновить: {}'.format(result.get('error', u'неизвестная ошибка'))
     else:
-        show(u'Состояние:', u'Файлы обновлены.' if result['status'] == 'updated' else u'Файлы уже актуальны.')
+        version = (result.get('new') or '')[:7]
+        message = (u'Файлы обновлены до {}.'.format(version) if result['status'] == 'updated'
+                   else u'IN_TOOL уже актуален.')
         try:
             controller = envvars.get_pyrevit_env_var('IN_TOOL_WhoDidThat_Inspector')
             if controller is not None and controller.window is not None:
                 controller.window.Close()
             original_stdout = sys.stdout
+            original_stderr = sys.stderr
             try:
                 sessionmgr.reload_pyrevit()
             finally:
                 sys.stdout = original_stdout
-            show(u'Перезагрузка:', u'pyRevit перезагружен.')
+                sys.stderr = original_stderr
+            reload_status = u'pyRevit перезагружен.'
+            message += u' ' + reload_status
         except Exception as exc:
-            show(u'Ошибка перезагрузки:', u'Файлы проверены, но интерфейс не перезагружен. Выполните pyRevit → Reload вручную. {}'.format(updater.safe_error(exc)))
+            warning = True
+            reload_status = u'Перезагрузка не выполнена: {}'.format(updater.safe_error(exc))
+            message += u' Выполните pyRevit → Reload вручную.'
 except Exception as exc:
-    show(u'Ошибка:', updater.safe_error(exc))
+    warning = True
+    result.update(status='error', error=updater.safe_error(exc))
+    message = u'Не удалось обновить: ' + result['error']
+
+report = updater.format_report(result, progress, reload_status)
+path = updater.save_report(report)
+if path:
+    report += u'\nЖурнал: ' + path
+# Keep the preview compact; complete errors and diagnostics are in the tooltip/log.
+short = message if len(message) <= 180 else message[:177] + u'…'
+updater.notify_result(forms, short, report, warning)

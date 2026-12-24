@@ -160,7 +160,7 @@ class Editor(forms.WPFWindow):
         self.EmptyState.Visibility = Visibility.Collapsed if loaded else Visibility.Visible
         self.Grid.Visibility = Visibility.Visible if loaded else Visibility.Collapsed
         self.TableActions.IsEnabled = loaded; self.ExportButton.IsEnabled = loaded
-        self.ImportButton.IsEnabled = loaded; self.ApplyButton.IsEnabled = loaded
+        self.ImportButton.IsEnabled = loaded; self.ApplyButton.IsEnabled = loaded; self.ReplaceButton.IsEnabled = loaded
         self.TablePicker.IsEnabled = self.doc is not None
 
     def cell_edit_ending(self, sender, args):
@@ -339,28 +339,158 @@ class Editor(forms.WPFWindow):
 
     def apply(self, sender, args): self.do_apply()
 
+    def current_position(self):
+        cell = self.Grid.CurrentCell
+        if cell.Column is None:
+            return (-1, -1)
+        return (self.Grid.Items.IndexOf(cell.Item), self.Grid.Columns.IndexOf(cell.Column))
+
+    def focus_cell(self, row, column):
+        from System.Windows.Controls import DataGridCellInfo
+        item = self.Grid.Items[row]; col = self.Grid.Columns[column]
+        cell = DataGridCellInfo(item, col)
+        self.Grid.CurrentCell = cell
+        self.Grid.SelectedCells.Clear(); self.Grid.SelectedCells.Add(cell)
+        self.Grid.ScrollIntoView(item, col)
+
+    def replace_cells(self, hits):
+        # Keep each row's original identity and update highlighting once,
+        # not for every cell in large tables.
+        changed = 0
+        self._updating = True
+        try:
+            for r, c, value, _ in hits:
+                row = self.Grid.Items[r].Row
+                key = 'C{}'.format(c)
+                if unicode(row[key]) != value:
+                    row[key] = value
+                    changed += 1
+        finally:
+            self._updating = False
+            self.update_status()
+        return changed
+
+    def open_replace(self, sender, args):
+        if not self.name: return
+        try:
+            self.commit_grid()
+            dialog = ReplaceDialog(self)
+            dialog.ShowDialog()
+        except Exception as error: self.error(error)
+
     def find_next(self, sender, args):
         try:
-            self.commit_grid(); query = self.SearchBox.Text.lower()
-            if not query: return
-            cells = [(r, c) for r, row in enumerate(self.raw_rows()) for c, value in enumerate(row) if query in value.lower()]
-            if not cells: self.SearchHint.Text = 'Не найдено'; return
-            current = (self.Grid.Items.IndexOf(self.Grid.CurrentCell.Item), self.Grid.Columns.IndexOf(self.Grid.CurrentCell.Column)) if self.Grid.CurrentCell.Column else (-1, -1)
-            found = next((cell for cell in cells if cell > current), cells[0])
-            from System.Windows.Controls import DataGridCellInfo
-            item = self.Grid.Items[found[0]]; column = self.Grid.Columns[found[1]]
-            self.Grid.SelectedCells.Clear(); self.Grid.SelectedCells.Add(DataGridCellInfo(item, column)); self.Grid.CurrentCell = DataGridCellInfo(item, column); self.Grid.ScrollIntoView(item, column)
-            self.SearchHint.Text = 'Найдено: {}'.format(len(cells))
+            self.commit_grid()
+            hits = model.find_replace_hits(self.raw_rows(), self.SearchBox.Text)
+            hit = model.next_match(hits, self.current_position())
+            if hit is None:
+                self.SearchHint.Text = 'Не найдено' if self.SearchBox.Text else ''
+                return
+            self.focus_cell(hit[0], hit[1])
+            self.SearchHint.Text = 'Найдено: {}'.format(len(hits))
         except Exception as error: self.error(error)
 
     def on_key_down(self, sender, args):
         if Keyboard.Modifiers == ModifierKeys.Control:
             if args.Key == Key.F: self.SearchBox.Focus(); args.Handled = True
+            elif args.Key == Key.H: self.open_replace(sender, args); args.Handled = True
             elif args.Key == Key.O: self.import_csv(sender, args); args.Handled = True
             elif args.Key == Key.S: self.export_csv(sender, args); args.Handled = True
             elif args.Key == Key.Enter: self.apply(sender, args); args.Handled = True
         elif args.Key == Key.Enter and self.SearchBox.IsKeyboardFocusWithin:
             self.find_next(sender, args); args.Handled = True
+
+
+class ReplaceDialog(forms.WPFWindow):
+    def __init__(self, editor):
+        forms.WPFWindow.__init__(self, 'replace.xaml')
+        self.editor = editor
+        self.Owner = editor
+        self._ready = False
+        # The selection scope is a snapshot: navigation in the dialog must
+        # not silently narrow a multi-cell selection to the current match.
+        current = editor.current_position()
+        self.column = current[1]
+        self.selection = set()
+        for cell in editor.Grid.SelectedCells:
+            r = editor.Grid.Items.IndexOf(cell.Item)
+            c = editor.Grid.Columns.IndexOf(cell.Column)
+            if r >= 0 and c >= 0:
+                self.selection.add((r,c))
+        if not self.selection and current[0] >= 0 and current[1] >= 0:
+            self.selection.add(current)
+        self.Scope.Items.Add('Вся таблица')
+        if self.column >= 0:
+            self.Scope.Items.Add('Текущий столбец')
+        if self.selection:
+            self.Scope.Items.Add('Выбранные ячейки')
+        self.Scope.SelectedIndex = 0
+        self.Query.Text = editor.SearchBox.Text
+        self._ready = True
+        self.refresh()
+        self.Loaded += self.focus_query
+        self.Closing += self.close_dialog
+
+    def focus_query(self, sender, args):
+        self.Query.Focus()
+        self.Query.SelectAll()
+
+    def hits(self):
+        rows = self.editor.raw_rows()
+        scope = None
+        if self.Scope.SelectedItem == 'Текущий столбец':
+            scope = set((r,self.column) for r in range(len(rows)))
+        elif self.Scope.SelectedItem == 'Выбранные ячейки':
+            scope = self.selection
+        return model.find_replace_hits(rows, self.Query.Text, self.Replacement.Text,
+                                       self.MatchCase.IsChecked == True,
+                                       self.WholeCell.IsChecked == True, scope)
+
+    def refresh(self, sender=None, args=None):
+        if not getattr(self, '_ready', False):
+            return
+        hits = self.hits()
+        self.Result.Text = ('Совпадений: {} • ячеек: {}'.format(sum(x[3] for x in hits), len(hits))
+                            if self.Query.Text else 'Введите текст для поиска')
+        self.NextButton.IsEnabled = self.OneButton.IsEnabled = self.AllButton.IsEnabled = bool(hits)
+        return hits
+
+    def find(self, sender, args):
+        hits = self.refresh()
+        hit = model.next_match(hits, self.editor.current_position())
+        if hit is not None:
+            self.editor.focus_cell(hit[0],hit[1])
+
+    def replace_one(self, sender, args):
+        hits = self.refresh()
+        hit = model.next_match(hits, self.editor.current_position(), include_current=True)
+        if hit is None: return
+        try:
+            changed = self.editor.replace_cells([hit])
+            hits = self.refresh()
+            next_hit = model.next_match(hits, hit[:2])
+            self.editor.focus_cell(*(next_hit[:2] if next_hit else hit[:2]))
+            self.Result.Text += ' • заменено ячеек: {}'.format(changed)
+        except Exception as error:
+            self.Result.Text = unicode(error)
+
+    def replace_all(self, sender, args):
+        hits = self.refresh()
+        if not hits: return
+        count = len(hits)
+        prompt = 'Заменить совпадения в {} ячейках? Изменится только черновик таблицы. Проверьте результат перед применением к семейству.'.format(count)
+        if MessageBox.Show(self, prompt, 'Заменить все', MessageBoxButton.YesNo) != MessageBoxResult.Yes:
+            return
+        try:
+            changed = self.editor.replace_cells(hits)
+            self.refresh()
+            self.Result.Text = 'Заменено ячеек: {}'.format(changed)
+            self.editor.notify('Заменено ячеек: {}. Проверьте черновик перед применением.'.format(changed))
+        except Exception as error:
+            self.Result.Text = unicode(error)
+
+    def close_dialog(self, sender, args):
+        self.editor.SearchBox.Text = self.Query.Text
 
 
 def main():

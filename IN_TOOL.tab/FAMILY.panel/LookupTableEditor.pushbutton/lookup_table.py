@@ -189,6 +189,31 @@ def encode_csv(headers, rows, delimiter=',', encoding='utf-8'):
     return text.encode(encoding)
 
 
+def find_replace_hits(rows, query, replacement='', match_case=False, whole_cell=False, scope=None):
+    """Literal search, restricted to data cells. Return row, col, new text, count."""
+    if not query:
+        return []
+    pattern = re.escape(query)
+    if whole_cell:
+        pattern = r'\A' + pattern + r'\Z'
+    expression = re.compile(pattern, re.UNICODE | (0 if match_case else re.IGNORECASE))
+    result = []
+    for r, row in enumerate(rows):
+        for c, value in enumerate(row):
+            if scope is not None and (r,c) not in scope:
+                continue
+            changed, count = expression.subn(lambda match: replacement, value)
+            if count:
+                result.append((r,c,changed,count))
+    return result
+
+
+def next_match(hits, position, include_current=False):
+    if not hits:
+        return None
+    return next((hit for hit in hits if hit[:2] > position or (include_current and hit[:2] == position)), hits[0])
+
+
 def align_rows(baseline, imported):
     sources = [None] * len(imported)
     matcher = difflib.SequenceMatcher(None, [tuple(r) for r in baseline],

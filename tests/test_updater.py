@@ -202,14 +202,13 @@ class RegressionTests(unittest.TestCase):
 
     def test_reload_restores_stdout_for_success_and_failure(self):
         for failure in (False, True):
-            class Output:
-                def print_html(self, text): print(text)
-            output = Output()
+            notifications = []
             def reload():
                 sys.stdout = None
+                sys.stderr = None
                 if failure: raise RuntimeError('reload failed')
             pyrevit = types.ModuleType('pyrevit')
-            pyrevit.script = SimpleNamespace(get_output=lambda: output)
+            pyrevit.forms = SimpleNamespace(show_balloon=lambda header,text,**kwargs: notifications.append((header,text,kwargs)))
             coreutils = types.ModuleType('pyrevit.coreutils')
             coreutils.envvars = SimpleNamespace(get_pyrevit_env_var=lambda key: None)
             coreutils.git = SimpleNamespace(libgit=None)
@@ -218,11 +217,54 @@ class RegressionTests(unittest.TestCase):
             fake_updater = SimpleNamespace(extension_root=lambda path: 'root',
                 GitBackend=lambda *args: object(),
                 update=lambda backend, report: {'status': 'current', 'branch': 'main'},
-                safe_error=lambda error: str(error))
+                safe_error=updater.safe_error, format_report=updater.format_report,
+                save_report=lambda report: None, notify_result=updater.notify_result)
             modules = {'pyrevit': pyrevit, 'pyrevit.coreutils': coreutils,
                        'pyrevit.loader': loader, 'System': types.ModuleType('System'),
                        'updater': fake_updater}
             output_buffer = io.StringIO()
-            with mock.patch.dict(sys.modules, modules), mock.patch.object(builtins, 'unicode', str, create=True), contextlib.redirect_stdout(output_buffer):
+            error_buffer = io.StringIO()
+            with mock.patch.dict(sys.modules, modules), contextlib.redirect_stdout(output_buffer), contextlib.redirect_stderr(error_buffer):
                 runpy.run_path(str(PATH.with_name('script.py')))
-            self.assertIn('Ошибка перезагрузки' if failure else 'pyRevit перезагружен', output_buffer.getvalue())
+                self.assertIs(sys.stdout,output_buffer)
+                self.assertIs(sys.stderr,error_buffer)
+            self.assertEqual(len(notifications),1)
+            self.assertIn('Reload вручную' if failure else 'pyRevit перезагружен',notifications[0][1])
+            self.assertEqual(output_buffer.getvalue(),'')
+            self.assertEqual(error_buffer.getvalue(),'')
+
+    def test_balloon_fallback_and_diagnostic_report(self):
+        calls=[]
+        def unavailable(*a,**kw): raise AttributeError('unavailable')
+        forms=SimpleNamespace(show_balloon=unavailable,toast=lambda message,**kw:calls.append(('toast',message)),
+                              alert=lambda message,**kw:calls.append(('alert',message)))
+        self.assertEqual(updater.notify_result(forms,'OK','details'),'toast')
+        self.assertEqual(updater.notify_result(forms,'ERROR','details',True),'alert')
+        self.assertEqual(calls,[('toast','OK'),('alert','ERROR\n\ndetails')])
+        report=updater.format_report({'status':'error','error':'failed https://user:secret@example.com'},['fetch failed'])
+        self.assertNotIn('secret',report)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ,{'LOCALAPPDATA':folder}):
+            path=pathlib.Path(updater.save_report(report))
+            self.assertEqual(path.parent.parent.name,'IN_TOOL')
+            self.assertEqual(path.read_text(encoding='utf-8'),report)
+
+    def test_error_notification_does_not_reload(self):
+        calls=[]
+        pyrevit=types.ModuleType('pyrevit')
+        pyrevit.forms=SimpleNamespace(show_balloon=lambda header,text,**kw:calls.append((text,kw)))
+        coreutils=types.ModuleType('pyrevit.coreutils')
+        coreutils.envvars=SimpleNamespace(get_pyrevit_env_var=lambda key: None)
+        coreutils.git=SimpleNamespace(libgit=None)
+        loader=types.ModuleType('pyrevit.loader')
+        reload=mock.Mock()
+        loader.sessionmgr=SimpleNamespace(reload_pyrevit=reload)
+        fake_updater=SimpleNamespace(extension_root=lambda path:'root',GitBackend=lambda *a:object(),
+            update=lambda backend,report:{'status':'error','error':'network failure'},
+            safe_error=updater.safe_error,format_report=updater.format_report,save_report=lambda report:None,
+            notify_result=updater.notify_result)
+        with mock.patch.dict(sys.modules,{'pyrevit':pyrevit,'pyrevit.coreutils':coreutils,'pyrevit.loader':loader,'System':types.ModuleType('System'),'updater':fake_updater}):
+            runpy.run_path(str(PATH.with_name('script.py')))
+        reload.assert_not_called()
+        self.assertEqual(len(calls),1)
+        self.assertIn('network failure',calls[0][0])
+        self.assertIn('network failure',calls[0][1]['tooltip'])

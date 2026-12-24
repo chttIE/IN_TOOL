@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Update this checkout only; LibGit2Sharp is supplied by pyRevit."""
 import os
+import io
 import re
 import time
 
@@ -36,6 +37,54 @@ def safe_error(exc, origin=None):
     if origin:
         message = message.replace(origin, '[origin]')
     return re.sub(r'(?i)https?://[^\s\'"<>]+', '[URL]', message)
+
+
+def format_report(result, progress, reload_status=None):
+    labels = [('root', u'Каталог'), ('branch', u'Ветка'), ('remote', u'Репозиторий'),
+              ('old', u'Было'), ('new', u'Получено'), ('actual', u'Текущий HEAD'),
+              ('status', u'Статус'), ('error', u'Ошибка')]
+    lines = [time.strftime('%Y-%m-%d %H:%M:%S')] + list(progress)
+    for key, label in labels:
+        if result.get(key):
+            lines.append(u'{}: {}'.format(label, safe_error(result[key])))
+    if reload_status:
+        lines.append(reload_status)
+    return u'\n'.join(lines)
+
+
+def save_report(report):
+    """Keep the last diagnostic report outside the Git working tree."""
+    folder = os.environ.get('LOCALAPPDATA')
+    if not folder:
+        return None
+    directory = os.path.join(folder, 'IN_TOOL', 'Update')
+    try:
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+        path = os.path.join(directory, 'last_update.log')
+        with io.open(path, 'w', encoding='utf-8') as stream:
+            stream.write(report)
+        return path
+    except (IOError, OSError):
+        return None
+
+
+def notify_result(forms, message, details, warning=False):
+    """Native Revit InfoCenter; fallback for unavailable/older pyRevit APIs."""
+    # Do not recreate the output panel just to report the result.
+    try:
+        forms.show_balloon(u'IN_TOOL', message, tooltip=details, group='IN_TOOL')
+        return 'balloon'
+    except Exception:
+        pass
+    if not warning:
+        try:
+            forms.toast(message, title='IN_TOOL')
+            return 'toast'
+        except Exception:
+            pass
+    forms.alert(message + u'\n\n' + details, title='IN_TOOL', warn_icon=warning)
+    return 'alert'
 
 
 class GitBackend(object):
