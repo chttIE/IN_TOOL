@@ -2,6 +2,8 @@
 from __future__ import unicode_literals
 
 import csv
+import difflib
+import ntpath
 import io
 import os
 import re
@@ -37,9 +39,9 @@ def parse_csv(data):
         delimiter = ','
     if PY2:
         rows = [[cell.decode('utf-8') for cell in row] for row in
-                csv.reader(text.encode('utf-8').splitlines(True), delimiter=str(delimiter))]
+                csv.reader(text.encode('utf-8').splitlines(True), delimiter=str(delimiter), strict=True)]
     else:
-        rows = list(csv.reader(io.StringIO(text, newline=''), delimiter=delimiter))
+        rows = list(csv.reader(io.StringIO(text, newline=''), delimiter=delimiter, strict=True))
     if not rows or not rows[0] or not any(rows[0]):
         raise ValueError('CSV не содержит заголовков')
     width = len(rows[0])
@@ -63,72 +65,29 @@ def encode_csv(headers, rows, delimiter=',', encoding='utf-8'):
     return text.encode(encoding)
 
 
-def paste(rows, width, row, column, text):
-    if PY2:
-        values = [[cell.decode('utf-8') for cell in line] for line in
-                  csv.reader(text.encode('utf-8').splitlines(True), delimiter='\t')]
-    else:
-        values = list(csv.reader(io.StringIO(text, newline=''), delimiter='\t'))
-    if values and any(len(line) != len(values[0]) for line in values):
-        raise ValueError('Число ячеек в строках буфера различается')
-    if any(column + len(line) > width for line in values):
-        raise ValueError('Данные выходят за границы столбцов')
-    result = [list(r) for r in rows]
-    for offset, line in enumerate(values):
-        while len(result) <= row + offset:
-            result.append([''] * width)
-        result[row + offset][column:column + len(line)] = line
-    return result
+def align_rows(baseline, imported):
+    sources = [None] * len(imported)
+    matcher = difflib.SequenceMatcher(None, [tuple(r) for r in baseline],
+                                      [tuple(r) for r in imported], autojunk=False)
+    for tag, a, b, c, d in matcher.get_opcodes():
+        if tag in ('equal', 'replace'):
+            for offset in range(min(b - a, d - c)):
+                sources[c + offset] = a + offset
+    return sources
 
 
-def formula(table, result_header, default, keys, headers):
-    table_name(table)
-    if '"' in table or '"' in result_header or not default.strip():
-        raise ValueError('Проверьте имя таблицы, столбец и значение по умолчанию')
-    if result_header not in headers[1:]:
-        raise ValueError('Выберите столбец результата')
-    if not keys or len(keys) >= len(headers):
-        raise ValueError('Укажите параметры поиска в порядке столбцов после описания')
-    if any(not key.strip() for key in keys):
-        raise ValueError('Имя параметра поиска не может быть пустым')
-    column = result_header.split('##', 1)[0]
-    return 'size_lookup("{}", "{}", {}, {})'.format(table, column, default.strip(), ', '.join(keys))
+def cell_changes(baseline, rows, sources):
+    return [[source is None or source < 0 or value != baseline[source][column]
+             for column, value in enumerate(row)]
+            for row, source in zip(rows, sources)]
 
 
-def compose_header(name, kind, units, description=False):
-    name=(name or '').strip()
-    if description:
-        return name
-    parts=[name,(kind or '').strip(),(units or '').strip()]
-    if any(not p or '##' in p or '\n' in p or '\r' in p for p in parts):
-        raise ValueError('Укажите имя, тип и единицы без разделителей ##.')
-    header='##'.join(parts)
-    validate_headers(['',header])
-    return header
-
-
-def parse_lookup_formula(expression):
-    """Parse only direct size_lookup() formulas; keep nested default expression intact."""
-    text=(expression or '').strip()
-    if not text.lower().startswith('size_lookup(') or not text.endswith(')'):
-        raise ValueError('Поддерживается прямая формула size_lookup(...).')
-    text=text[text.index('(')+1:-1]
-    parts=[];start=0;depth=0;quoted=False
-    for i,c in enumerate(text):
-        if c=='"':quoted=not quoted
-        elif not quoted:
-            if c=='(':depth+=1
-            elif c==')':
-                depth-=1
-                if depth<0:raise ValueError('Неверные скобки в формуле.')
-            elif c==',' and depth==0:
-                parts.append(text[start:i].strip());start=i+1
-    parts.append(text[start:].strip())
-    if quoted or depth or len(parts)<4 or any(not v for v in parts):
-        raise ValueError('Не удалось разобрать аргументы size_lookup.')
-    if any(not x.startswith('"') or not x.endswith('"') or '"' in x[1:-1] for x in parts[:2]):
-        raise ValueError('Имя таблицы и столбца должны быть строками.')
-    return parts[0][1:-1],parts[1][1:-1],parts[2],parts[3:]
+def validate_import(name, headers, filename, imported_headers):
+    stem, extension = ntpath.splitext(ntpath.basename(filename))
+    if extension.lower() != '.csv' or stem.lower() != name.lower():
+        raise ValueError('Имя CSV должно совпадать с именем таблицы')
+    if list(headers) != list(imported_headers):
+        raise ValueError('Заголовки CSV должны точно совпадать с таблицей')
 
 
 def validate_headers(headers):
@@ -137,7 +96,8 @@ def validate_headers(headers):
     names = []
     for header in headers[1:]:
         parts = header.split('##')
-        if len(parts) != 3 or not all(part.strip() for part in parts):
+        if (len(parts) != 3 or not parts[0].strip() or not parts[1].strip() or
+                (parts[1].strip().upper() != 'OTHER' and not parts[2].strip())):
             raise ValueError('Заголовок должен иметь вид Имя##ТИП##ЕДИНИЦЫ: ' + header)
         if parts[1].upper() not in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE', 'OTHER'):
             raise ValueError('Неизвестный тип столбца: ' + parts[1])
@@ -146,7 +106,7 @@ def validate_headers(headers):
         names.append(parts[0].lower())
 
 
-def apply_table(doc, db, name, path, parameter=None, expression=None):
+def apply_table(doc, db, name, path):
     tx = db.Transaction(doc, 'Таблица поиска: ' + name)
     started = False
     try:
@@ -154,18 +114,14 @@ def apply_table(doc, db, name, path, parameter=None, expression=None):
             raise Exception('Не удалось начать транзакцию')
         started = True
         manager = db.FamilySizeTableManager.GetFamilySizeTableManager(doc, doc.OwnerFamily.Id)
-        if manager is None:
-            if not db.FamilySizeTableManager.CreateFamilySizeTableManager(doc, doc.OwnerFamily.Id):
-                raise Exception('Не удалось создать менеджер таблиц')
-            manager = db.FamilySizeTableManager.GetFamilySizeTableManager(doc, doc.OwnerFamily.Id)
-        if manager.HasSizeTable(name) and not manager.RemoveSizeTable(name):
+        if manager is None or not manager.HasSizeTable(name):
+            raise ValueError('Таблица больше не доступна в семействе')
+        if not manager.RemoveSizeTable(name):
             raise Exception('Не удалось заменить таблицу')
         info = db.FamilySizeTableErrorInfo()
         if not manager.ImportSizeTable(doc, path, info) or not manager.HasSizeTable(name):
             raise Exception('Ошибка импорта: {} (строка {}, столбец {}, заголовок {})'.format(
                 info.FamilySizeTableErrorType, info.InvalidRowIndex, info.InvalidColumnIndex, info.InvalidHeaderText))
-        if parameter is not None:
-            doc.FamilyManager.SetFormula(parameter, expression)
         if tx.Commit() != db.TransactionStatus.Committed:
             raise Exception('Revit не подтвердил транзакцию')
         started = False
