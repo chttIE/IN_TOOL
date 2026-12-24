@@ -3,6 +3,7 @@ from __future__ import unicode_literals
 
 import csv
 import difflib
+from decimal import Decimal, InvalidOperation
 import ntpath
 import io
 import os
@@ -10,6 +11,7 @@ import re
 import sys
 
 PY2 = sys.version_info[0] == 2
+text_type = unicode if PY2 else str
 
 
 def table_name(name):
@@ -42,7 +44,48 @@ def _decoded_row(row):
     return [cell.decode('utf-8') for cell in row] if PY2 else row
 
 
-def parse_csv(data, expected_headers=None):
+class CsvWidthError(ValueError):
+    pass
+
+
+def _equal_cell(header, a, b):
+    if a == b:
+        return True
+    parts = header.split('##')
+    if len(parts) != 3 or parts[1].upper() not in ('NUMBER','LENGTH','AREA','VOLUME','ANGLE'):
+        return False
+    try:
+        # Never round numbers or turn text descriptions into numeric keys.
+        first, second = Decimal(a.replace(',', '.')), Decimal(b.replace(',', '.'))
+        return first.is_finite() and second.is_finite() and first == second
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def _native_row(table, row_index, headers, fields, separator):
+    if table is None or table.NumberOfColumns != len(headers) or row_index >= table.NumberOfRows:
+        return None
+    result = []
+    offset = 0
+    for i, header in enumerate(headers):
+        expected = table.AsValueString(row_index, i)
+        expected = '' if expected is None else text_type(expected)
+        if offset >= len(fields):
+            return None
+        # A quoted cell already occupies one CSV field; an unquoted cell may
+        # occupy several. Only join if the actual Revit cell confirms its value.
+        if _equal_cell(header, fields[offset], expected):
+            result.append(fields[offset]); offset += 1
+            continue
+        count = expected.count(separator) + 1
+        candidate = separator.join(fields[offset:offset+count])
+        if count <= 1 or offset + count > len(fields) or candidate != expected:
+            return None
+        result.append(candidate); offset += count
+    return result if offset == len(fields) else None
+
+
+def parse_csv(data, expected_headers=None, native_table=None):
     text, encoding = decode_csv(data)
     # The header, not the values (which can contain decimal commas), identifies
     # the separator of a Revit lookup table.
@@ -79,13 +122,56 @@ def parse_csv(data, expected_headers=None):
                 raise ValueError('CSV не содержит заголовков')
             continue
         if len(row) != len(headers):
-            raise ValueError('CSV: строка {} (конец записи), ожидалось {} столбцов, найдено {}. '
-                             'Разделитель: {!r}. Проверьте кавычки, лишние разделители и пропущенные ячейки.'.format(
-                                 reader.line_num, len(headers), len(row), delimiter))
+            restored = _native_row(native_table, len(rows), headers, row, delimiter)
+            if restored is None:
+                raise CsvWidthError('CSV: строка {} (конец записи), ожидалось {} столбцов, найдено {}. '
+                                    'Разделитель: {!r}. Проверьте кавычки, лишние разделители и пропущенные ячейки.'.format(
+                                        reader.line_num, len(headers), len(row), delimiter))
+            row = restored
         rows.append(row)
     if headers is None:
         raise ValueError('CSV не содержит заголовков')
+    if native_table is not None and (len(rows) != native_table.NumberOfRows or len(headers) != native_table.NumberOfColumns):
+        raise CsvWidthError('Экспорт CSV и исходная таблица Revit имеют разные размеры; восстановление отменено.')
     return headers, rows, delimiter, encoding
+
+
+def read_revit_csv(data, manager, name):
+    try:
+        return parse_csv(data) + (False,)
+    except CsvWidthError as original:
+        table = manager.GetSizeTable(name)
+        if table is None:
+            raise original
+        try:
+            return parse_csv(data, native_table=table) + (True,)
+        except CsvWidthError as failure:
+            raise CsvWidthError(text_type(failure) + ' Revit API не подтвердил границы ячеек; данные не изменены.')
+        finally:
+            table.Dispose()
+
+
+def safe_revit_separator(headers, rows, preferred):
+    # Revit itself exports some text cells without quoting; avoid a separator
+    # appearing anywhere in the data when a supported alternative exists.
+    present = set(char for row in [headers]+rows for value in row for char in value if char in ',;:|')
+    for separator in (preferred, ',', ';', '|', ':'):
+        if separator in ',;:|' and separator not in present:
+            return separator
+    raise ValueError('Не найден безопасный разделитель CSV для Revit. Экспортируйте Excel; семейство не изменено.')
+
+
+def verify_recovered_export(manager, name, path, headers, rows):
+    if not manager.ExportSizeTable(name, path):
+        raise ValueError('Revit не подтвердил контрольный экспорт; изменения отменены.')
+    with open(path, 'rb') as stream:
+        actual_headers, actual_rows, _, _, _ = read_revit_csv(stream.read(), manager, name)
+    if list(headers) != list(actual_headers) or len(rows) != len(actual_rows):
+        raise ValueError('После импорта изменилась структура таблицы; изменения отменены.')
+    for i, (expected, actual) in enumerate(zip(rows, actual_rows)):
+        for j, (a, b) in enumerate(zip(expected, actual)):
+            if not _equal_cell(headers[j], a, b):
+                raise ValueError('Контрольный экспорт: изменилось значение в строке {}, столбце {}; изменения отменены.'.format(i+2,j+1))
 
 
 def encode_csv(headers, rows, delimiter=',', encoding='utf-8'):
@@ -144,7 +230,7 @@ def validate_headers(headers):
         names.append(parts[0].lower())
 
 
-def apply_table(doc, db, name, path):
+def apply_table(doc, db, name, path, verify=None):
     tx = db.Transaction(doc, 'Таблица поиска: ' + name)
     started = False
     try:
@@ -160,6 +246,8 @@ def apply_table(doc, db, name, path):
         if not manager.ImportSizeTable(doc, path, info) or not manager.HasSizeTable(name):
             raise Exception('Ошибка импорта: {} (строка {}, столбец {}, заголовок {})'.format(
                 info.FamilySizeTableErrorType, info.InvalidRowIndex, info.InvalidColumnIndex, info.InvalidHeaderText))
+        if verify is not None:
+            verify(manager)
         if tx.Commit() != db.TransactionStatus.Committed:
             raise Exception('Revit не подтвердил транзакцию')
         started = False

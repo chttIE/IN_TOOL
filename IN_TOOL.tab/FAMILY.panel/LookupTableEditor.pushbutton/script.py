@@ -45,7 +45,7 @@ class Editor(forms.WPFWindow):
         self.doc = doc if doc.IsFamilyDocument else None
         self.owns_family = False; self._family_id = None; self._updating = False; self._finishing_cell = False
         self.name = None; self.headers = []; self.baseline = []; self.data = None
-        self.delimiter = ','; self.encoding = 'utf-8'; self._family_choices = []
+        self.delimiter = ','; self.encoding = 'utf-8'; self.recovered = False; self._family_choices = []
         self.FamilySubtitle.Text = self.doc.OwnerFamily.Name if self.doc else 'Выберите семейство из проекта'
         self.FamilyBar.Visibility = Visibility.Visible if self.project else Visibility.Collapsed
         self.ApplyButton.Content = 'Применить в проект' if self.project else 'Применить к семейству'
@@ -218,10 +218,10 @@ class Editor(forms.WPFWindow):
             if not manager or not manager.HasSizeTable(name): raise ValueError('Таблица больше не доступна.')
             folder = tempfile.mkdtemp(); path = os.path.join(folder, model.table_name(name) + '.csv')
             if not manager.ExportSizeTable(name, path): raise ValueError('Не удалось экспортировать таблицу.')
-            with open(path, 'rb') as stream: headers, rows, delimiter, encoding = model.parse_csv(stream.read())
-            self.name = name; self.headers = list(headers); self.delimiter = delimiter; self.encoding = encoding
+            with open(path, 'rb') as stream: headers, rows, delimiter, encoding, recovered = model.read_revit_csv(stream.read(), manager, name)
+            self.name = name; self.headers = list(headers); self.delimiter = delimiter; self.encoding = encoding; self.recovered = recovered
             self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))))
-            self.notify('Таблица открыта.'); return True
+            self.notify('Таблица открыта. Границы ячеек подтверждены Revit API.' if recovered else 'Таблица открыта.'); return True
         except Exception as error: self.error(error); return False
         finally:
             if folder: shutil.rmtree(folder, ignore_errors=True)
@@ -297,7 +297,12 @@ class Editor(forms.WPFWindow):
             path = dialog.FileName
             model.validate_import(self.name, self.headers, path, self.headers)
             is_excel = os.path.splitext(path)[1].lower() == '.xlsx'
-            data = excel.encode_xlsx(self.headers, self.raw_rows()) if is_excel else model.encode_csv(self.headers, self.raw_rows(), self.delimiter, self.encoding)
+            rows = self.raw_rows()
+            if is_excel:
+                data = excel.encode_xlsx(self.headers, rows)
+            else:
+                separator = model.safe_revit_separator(self.headers, rows, self.delimiter) if self.recovered else self.delimiter
+                data = model.encode_csv(self.headers, rows, separator, self.encoding)
             with open(path, 'wb') as stream: stream.write(data)
             self.notify('Сохранено: ' + path)
             if is_excel:
@@ -314,10 +319,16 @@ class Editor(forms.WPFWindow):
             self.commit_grid(); manager = self.manager()
             if not manager or not manager.HasSizeTable(self.name): raise ValueError('Таблица больше не доступна.')
             model.validate_headers(self.headers); rows = self.raw_rows()
-            data = model.encode_csv(self.headers, rows, self.delimiter, self.encoding)
+            if rows == self.baseline:
+                self.notify('Изменений нет.'); return True
+            separator = model.safe_revit_separator(self.headers, rows, self.delimiter) if self.recovered else self.delimiter
+            data = model.encode_csv(self.headers, rows, separator, self.encoding)
             folder = tempfile.mkdtemp(); path = os.path.join(folder, model.table_name(self.name) + '.csv')
             with open(path, 'wb') as stream: stream.write(data)
-            model.apply_table(self.doc, DB, self.name, path)
+            verify = None
+            if self.recovered:
+                verify = lambda imported: model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows)
+            model.apply_table(self.doc, DB, self.name, path, verify)
             if self.project and self.doc.LoadFamily(self.project, SafeLoadOptions(self.doc.OwnerFamily.Name)) is None:
                 raise ValueError('Revit не подтвердил загрузку семейства в проект. Повторите применение.')
             self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))))

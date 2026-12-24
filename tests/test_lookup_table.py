@@ -116,6 +116,64 @@ class ModelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 excel.parse_xlsx(result.getvalue(),headers)
 
+    def test_native_recovery_12_columns_19_fields(self):
+        headers=['']+['P{}##NUMBER##GENERAL'.format(i) for i in range(10)]+['Note##OTHER##']
+        normal=['A']+['1']*10+['ok']
+        special=['B']+['1.00']*10+['a,b,c,d,e,f,g,h']
+        raw=(','.join(headers)+'\r\n'+(','.join(normal)+'\r\n')*4161+','.join(special)+'\r\n').encode()
+        with self.assertRaisesRegex(model.CsvWidthError,'строка 4163.*12 столбцов.*19'):
+            model.parse_csv(raw)
+        class Table:
+            NumberOfColumns=12
+            NumberOfRows=4162
+            disposed=False
+            def AsValueString(self,row,col):
+                return (['B']+['1']*10+['a,b,c,d,e,f,g,h'])[col] if row==4161 else normal[col]
+            def Dispose(self): self.disposed=True
+        table=Table()
+        class Manager:
+            def GetSizeTable(self,name): return table
+        h,rows,d,e,recovered=model.read_revit_csv(raw,Manager(),'Lookup')
+        self.assertTrue(recovered)
+        self.assertTrue(table.disposed)
+        self.assertEqual((h,rows[-1]),(headers,special))
+        self.assertEqual(len(rows),4162)
+        self.assertEqual(model.safe_revit_separator(h,rows,d),';')
+        self.assertEqual(model.parse_csv(model.encode_csv(h,rows,';',e))[:2],(h,rows))
+
+    def test_recovery_rejects_unconfirmed_join_and_wrong_count(self):
+        raw=b',D##NUMBER##GENERAL,T##OTHER##\r\nx,1,a,b\r\n'
+        class Table:
+            NumberOfColumns=3
+            NumberOfRows=1
+            def AsValueString(self,row,col): return ['x','1','a,c'][col]
+        with self.assertRaises(model.CsvWidthError):
+            model.parse_csv(raw,native_table=Table())
+        table=Table()
+        table.AsValueString=lambda row,col: ['x','1','a,b'][col]
+        table.NumberOfRows=2
+        with self.assertRaises(model.CsvWidthError):
+            model.parse_csv(raw,native_table=table)
+        with self.assertRaises(model.CsvWidthError):
+            model.parse_csv(raw)
+
+    def test_recovered_verification_detects_changed_values(self):
+        import tempfile
+        h=['','D##NUMBER##GENERAL','T##OTHER##']
+        class Manager:
+            rows=[['x','1.00','hello,world']]
+            def ExportSizeTable(self,name,path):
+                pathlib.Path(path).write_bytes(model.encode_csv(h,self.rows,';'))
+                return True
+        manager=Manager()
+        with tempfile.TemporaryDirectory() as path:
+            filename=str(pathlib.Path(path)/'verify.csv')
+            model.verify_recovered_export(manager,'Table',filename,h,[['x','1','hello,world']])
+            with self.assertRaises(ValueError):
+                model.verify_recovered_export(manager,'Table',filename,h,[['x','1','different']])
+            with self.assertRaises(ValueError):
+                model.safe_revit_separator(h,[['x','1','a,b;c:d|e']],',')
+
     def test_alignment_and_changes(self):
         baseline = [['a'], ['b'], ['b'], ['c']]
         rows = [['a'], ['new'], ['b'], ['c'], ['tail']]
@@ -167,6 +225,15 @@ class ModelTests(unittest.TestCase):
         class Doc: OwnerFamily = Owner()
         with self.assertRaises(Exception):
             model.apply_table(Doc(), DB, 'Table', 'Table.csv')
+        self.assertTrue(manager.existing)
+        def successful_import(doc,path,info):
+            manager.existing=True
+            return True
+        manager.ImportSizeTable=successful_import
+        def verification_failed(imported):
+            raise ValueError('Values differ')
+        with self.assertRaisesRegex(ValueError,'Values differ'):
+            model.apply_table(Doc(),DB,'Table','Table.csv',verification_failed)
         self.assertTrue(manager.existing)
 
 
