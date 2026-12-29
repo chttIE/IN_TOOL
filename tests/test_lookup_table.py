@@ -14,6 +14,61 @@ excel_spec.loader.exec_module(excel)
 
 
 class ModelTests(unittest.TestCase):
+    def test_alphabet_runs_preserve_mixed_text(self):
+        value = 'Рaз-12, Ёёéß ΩØ'
+        self.assertEqual(model.alphabet_runs(value), [
+            ('cyrillic', 'Р'), ('latin', 'a'), ('cyrillic', 'з'),
+            (None, '-12, '), ('cyrillic', 'Ёё'), ('latin', 'éß'),
+            (None, ' Ω'), ('latin', 'Ø'),
+        ])
+        self.assertEqual(model.alphabet_runs('001,5 %'), [(None, '001,5 %')])
+        self.assertEqual(model.alphabet_runs(''), [])
+        self.assertEqual(model.alphabet_runs('е\u0308a\u0301 ²'), [('cyrillic','е\u0308'), ('latin','a\u0301'), (None,' ²')])
+
+    def test_column_catalog_uses_revit_compatible_units_and_types(self):
+        class Id:
+            def __init__(self, value): self.TypeId = value
+            def __eq__(self, other): return self.TypeId == other.TypeId
+        number = Id('number')
+        class Spec: Number = number
+        class Utils:
+            @staticmethod
+            def GetAllMeasurableSpecs(): return [number, Id('flow'), Id('mass'), Id('unavailable')]
+            @staticmethod
+            def GetTypeCatalogStringForSpec(spec): return '' if spec.TypeId == 'unavailable' else spec.TypeId.upper()
+            @staticmethod
+            def GetValidUnits(spec): return [Id(spec.TypeId+'-unit'), Id('invalid'), Id('empty')]
+            @staticmethod
+            def IsValidUnit(spec, unit): return unit.TypeId != 'invalid'
+            @staticmethod
+            def GetTypeCatalogStringForUnit(unit): return '' if unit.TypeId == 'empty' else unit.TypeId.upper()
+        class Labels:
+            @staticmethod
+            def GetLabelForSpec(spec): return spec.TypeId
+            @staticmethod
+            def GetLabelForUnit(unit): return unit.TypeId
+        class DB: SpecTypeId, UnitUtils, LabelUtils = Spec, Utils, Labels
+        catalog = model.column_type_catalog(DB)
+        self.assertEqual([kind for _, kind, _ in catalog], ['OTHER', 'NUMBER', 'FLOW', 'MASS'])
+        self.assertEqual(model.new_column_header('Расход', 'FLOW', 'FLOW-UNIT', catalog), 'Расход##FLOW##FLOW-UNIT')
+        self.assertEqual(model.new_column_header('Текст', 'OTHER', '', catalog), 'Текст##OTHER##')
+        with self.assertRaises(ValueError): model.new_column_header('X', 'FLOW', 'MASS-UNIT', catalog)
+        with self.assertRaises(ValueError): model.new_column_header('X##Y', 'OTHER', '', catalog)
+
+    def test_column_schema_changes_keep_source_data_and_protect_required_columns(self):
+        headers = ['', 'A##OTHER##', 'B##NUMBER##GENERAL']
+        rows = [['key1', 'A', '001'], ['key2', 'B', '2']]
+        added, draft = model.add_column(headers, rows, 'C##OTHER##')
+        self.assertEqual((added, draft), (headers + ['C##OTHER##'], [rows[0]+[''], rows[1]+['']]))
+        self.assertEqual(model.project_rows(headers, rows, added), [rows[0]+[None], rows[1]+[None]])
+        reduced, reduced_rows = model.remove_column(added, draft, 1)
+        self.assertEqual((reduced, reduced_rows), (['', headers[2], added[3]], [['key1','001',''], ['key2','2','']]))
+        self.assertEqual(model.project_rows(headers, rows, reduced), [['key1','001',None], ['key2','2',None]])
+        self.assertEqual((headers, rows), (['', 'A##OTHER##', 'B##NUMBER##GENERAL'], [['key1','A','001'], ['key2','B','2']]))
+        with self.assertRaises(ValueError): model.add_column(headers, rows, 'a##NUMBER##GENERAL')
+        with self.assertRaises(ValueError): model.remove_column(headers, rows, 0)
+        with self.assertRaises(ValueError): model.remove_column(['', 'A##OTHER##'], [['key','A']], 1)
+
     def test_catalog_types_and_roundtrip(self):
         class Id:
             def __init__(self, value): self.TypeId = value

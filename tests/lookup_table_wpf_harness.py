@@ -1,0 +1,317 @@
+# -*- coding: utf-8 -*-
+from __future__ import unicode_literals
+import os, sys, types, copy, time, tempfile
+import clr
+clr.AddReference('PresentationFramework')
+clr.AddReference('PresentationCore')
+clr.AddReference('WindowsBase')
+clr.AddReferenceToFileAndPath(os.environ.get('PYREVIT_WPF_DLL') or os.path.join(os.environ['APPDATA'], 'pyRevit-Master', 'bin', 'netfx', 'engines', 'IPY2712PR', 'pyRevitLabs.IronPython.Wpf.dll'))
+import wpf
+# Synthetic Revit boundary; real IronPython, WPF, editor.xaml, column.xaml and Editor handlers.
+# Run: ipy.exe -X:Frames tests/lookup_table_wpf_harness.py
+from System import Action
+from System.Windows import Window, Visibility, Rect, Point, RoutedEventArgs, DependencyProperty, WindowStartupLocation
+from System.Windows.Controls import TextBlock, TextBox, DataGridCell, ContentPresenter
+from System.Windows.Controls.Primitives import ButtonBase, DataGridColumnHeader
+from System.Windows.Input import ModifierKeys
+from System.Windows.Threading import DispatcherPriority
+from System.Windows.Media import PixelFormats, DrawingVisual, VisualTreeHelper, VisualBrush, Stretch, BrushMappingMode
+from System.Windows.Media.Imaging import RenderTargetBitmap, PngBitmapEncoder, BitmapFrame
+from System.IO import FileStream, FileMode
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOL = os.path.join(ROOT, 'IN_TOOL.tab', 'FAMILY.panel', 'LookupTableEditor.pushbutton')
+OUT = tempfile.mkdtemp(prefix='lookup_wpf_')
+sys.path.insert(0, TOOL)
+import lookup_table as model
+import lookup_excel as excel
+class Obj(object): pass
+headers = ['', 'Производитель_Воздухоотводчик##NUMBER##GENERAL', 'ADSK_Наименование_полное__Ё##OTHER##', 'ADSK_Наименование краткое##OTHER##', 'ADSK_Код изделия##OTHER##', 'Размер_А##LENGTH##MILLIMETERS', 'ADSK_Масса##MASS##KILOGRAMS', 'Расход_воды##PIPING FLOW##LITERS_PER_SECOND', 'Давление##PRESSURE##PASCALS', 'Стоимость##CURRENCY##CURRENCY', 'Будущий_тип##FUTURE TYPE##FUTURE UNIT', 'Бумага##PAPER LENGTH##MILLIMETERS']
+rows = [['Строка_{}'.format(i), '0.5', 'Автоматический воздухоотводчик Airvent с резьбовым присоединением_Ё_{}'.format(i), 'Краткое_имя_{}'.format(i), '001_00{}'.format(i), '25', '1.25', '0.2000000000000000001', '123456789.123456789', '1.25', '42', '1'] for i in range(9)]
+exported_headers = ['', '##NUMBER##GENERAL', 'ADSK_##OTHER##', 'ADSK_##OTHER##', 'ADSK_##OTHER##', '##LENGTH##MILLIMETERS', 'ADSK_##MASS##KILOGRAMS', '##PIPING FLOW##LITERS_PER_SECOND', '##PRESSURE##PASCALS', '##CURRENCY##CURRENCY', '##FUTURE TYPE##FUTURE UNIT', '##PAPER LENGTH##MILLIMETERS']
+exported_rows = [['', '0,500000', '', '', r[4], '25.000000', '1,250000', '0,2000000000000000001', '123456789,123456789', '1,250000', '42,000000', '1,000000'] for r in rows]
+expected = [[r[0], e[1], r[2], r[3], r[4], e[5], e[6], e[7], e[8], e[9], e[10], e[11]] for r,e in zip(rows, exported_rows)]
+name = 'Воздухоотводчик_Ё'
+class Id(object):
+    def __init__(self,value): self.TypeId=value
+    def __eq__(self,other): return isinstance(other,Id) and self.TypeId==other.TypeId
+number=Id('number'); empty=Id(''); text=Id('text')
+class Spec(object):
+    Number=number
+    class String(object): Text=text
+class Utils(object):
+    @staticmethod
+    def IsValidUnit(spec,unit):
+        if manager.failure=='valid': raise ValueError('injected validity failure')
+        return (spec.TypeId,unit.TypeId) in [('length','MILLIMETERS'),('length','INCHES'),('area','SQUARE_METERS'),('volume','CUBIC_METERS'),('angle','DEGREES'),('mass','KILOGRAMS'),('piping flow','LITERS_PER_SECOND'),('pressure','PASCALS'),('currency','CURRENCY'),('future type','FUTURE UNIT'),('paper length','MILLIMETERS')]
+    @staticmethod
+    def GetTypeCatalogStringForSpec(spec):
+        if manager.failure=='catalog': raise ValueError('injected catalog failure')
+        return spec.TypeId.upper()
+    @staticmethod
+    def GetTypeCatalogStringForUnit(unit): return unit.TypeId
+class Header(object):
+    def __init__(self,raw,owner):
+        self.parts=raw.split('##'); self.Name=self.parts[0]; self.owner=owner; self.disposed=False
+    def GetSpecTypeId(self):
+        if self.owner.failure=='spec': raise ValueError('injected spec getter failure')
+        return {'NUMBER':number,'OTHER':empty}.get(self.parts[1],Id(self.parts[1].lower()))
+    def GetUnitTypeId(self):
+        if self.owner.failure=='unit': raise ValueError('injected unit getter failure')
+        return empty if self.parts[1] in ('NUMBER','OTHER') else Id(self.parts[2])
+    def Dispose(self): self.disposed=True
+class Table(object):
+    def __init__(self, owner):
+        self.owner=owner; self.NumberOfRows=len(owner.native_rows); self.NumberOfColumns=len(owner.native_headers); self.calls=0; self.disposed=False; self.created_headers=[]
+    def GetColumnHeader(self,col):
+        if self.owner.failure == 'header': raise ValueError('injected native header failure')
+        result=Header(self.owner.native_headers[col], self.owner)
+        self.created_headers.append(result)
+        return result
+    def AsValueString(self,row,col):
+        self.calls+=1
+        if self.owner.failure == 'cell': raise ValueError('injected native cell failure')
+        return self.owner.native_rows[row][col]
+    def Dispose(self): self.disposed=True
+class Manager(object):
+    def __init__(self): self.reset()
+    def reset(self):
+        self.native_headers=copy.deepcopy(headers); self.native_rows=copy.deepcopy(rows)
+        self.csv_headers=copy.deepcopy(exported_headers); self.csv_rows=copy.deepcopy(exported_rows)
+        self.failure=None; self.corrupt=None; self.tables=[]; self.export_calls=0; self.import_calls=0; self.existing=True
+    def GetAllSizeTableNames(self): return [name]
+    def HasSizeTable(self,value): return self.existing and value==name
+    def GetSizeTable(self,value):
+        table=Table(self); self.tables.append(table); return table
+    def ExportSizeTable(self,value,path):
+        self.export_calls+=1
+        with open(path,'wb') as stream: stream.write(model.encode_csv(self.csv_headers,self.csv_rows,';', 'utf-8-sig'))
+        return True
+    def RemoveSizeTable(self,value): self.existing=False; return True
+    def ImportSizeTable(self,doc,path,info):
+        self.import_calls+=1
+        with open(path,'rb') as stream: h,r,_,_=model.parse_csv(stream.read())
+        self.csv_headers=copy.deepcopy(h); self.csv_rows=copy.deepcopy(r)
+        self.native_headers=copy.deepcopy(h); self.native_rows=copy.deepcopy(r); self.existing=True
+        if self.corrupt=='value': self.native_rows[0][2]='CORRUPTED_NATIVE_ONLY'
+        if self.corrupt=='name': self.native_headers[2]='CORRUPTED_NAME##OTHER##'
+        if self.corrupt=='unit': self.native_headers[5]=self.native_headers[5].replace('MILLIMETERS','INCHES')
+        if self.corrupt=='casing': self.csv_headers=[h if i==0 else '##'.join([h.split('##')[0]]+[p.lower() for p in h.split('##')[1:]]) for i,h in enumerate(self.csv_headers)]
+        return True
+manager=Manager()
+class Status(object): Started,Committed,RolledBack=range(3)
+transactions=[]
+class Transaction(object):
+    def __init__(self,doc,name): self.status=None; transactions.append(self)
+    def Start(self):
+        self.snapshot=copy.deepcopy((manager.native_headers,manager.native_rows,manager.csv_headers,manager.csv_rows,manager.existing))
+        self.status=Status.Started; return self.status
+    def GetStatus(self): return self.status
+    def Commit(self): self.status=Status.Committed; return self.status
+    def RollBack(self):
+        manager.native_headers,manager.native_rows,manager.csv_headers,manager.csv_rows,manager.existing=self.snapshot
+        self.status=Status.RolledBack
+class Managers(object):
+    @staticmethod
+    def GetFamilySizeTableManager(doc,identity): return manager
+class WPFWindow(Window):
+    def __init__(self,path): wpf.LoadComponent(self,os.path.join(TOOL,path))
+pyrevit=types.ModuleType('pyrevit'); pyrevit.DB=Obj(); pyrevit.DB.IFamilyLoadOptions=object
+pyrevit.DB.FamilySizeTableManager=Managers; pyrevit.DB.Transaction=Transaction; pyrevit.DB.TransactionStatus=Status
+pyrevit.DB.FamilySizeTableErrorInfo=Obj
+pyrevit.DB.SpecTypeId=Spec; pyrevit.DB.UnitUtils=Utils
+pyrevit.forms=Obj(); pyrevit.forms.WPFWindow=WPFWindow; pyrevit.revit=Obj()
+sys.modules['pyrevit']=pyrevit
+ns={'__name__':'qa_lookup','__file__':os.path.join(TOOL,'script.py')}
+exec(compile(open(ns['__file__'],'rb').read().decode('utf-8-sig'), ns['__file__'],'exec'),ns)
+doc=Obj(); doc.IsFamilyDocument=True; doc.OwnerFamily=Obj(); doc.OwnerFamily.Name='QA_Семейство'; doc.OwnerFamily.Id=1
+editor=ns['Editor'](doc); editor.may_leave=lambda: True
+Utils.GetAllMeasurableSpecs=staticmethod(lambda: [number,Id('mass'),Id('piping flow')])
+Utils.GetValidUnits=staticmethod(lambda spec: [Id('KILOGRAMS' if spec.TypeId=='mass' else 'LITERS_PER_SECOND')])
+
+
+def render():
+    editor.UpdateLayout(); editor.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, Action(lambda: None)); editor.UpdateLayout()
+
+
+def walk(node):
+    yield node
+    for i in range(VisualTreeHelper.GetChildrenCount(node)):
+        for child in walk(VisualTreeHelper.GetChild(node,i)): yield child
+
+
+def content(row, column):
+    col=editor.Grid.Columns[column]; item=editor.Grid.Items[row]
+    editor.Grid.ScrollIntoView(item,col); render()
+    result=col.GetCellContent(item)
+    assert result is not None
+    return result
+
+
+def cell_container(block):
+    current=block
+    while current is not None and not isinstance(current,DataGridCell): current=VisualTreeHelper.GetParent(current)
+    assert current is not None
+    return current
+
+
+def assert_colored(block, value):
+    assert isinstance(block,TextBlock)
+    actual=[]
+    from System.Windows.Documents import Run
+    for run in block.Inlines:
+        assert isinstance(run,Run)
+        brush=run.ReadLocalValue(Run.ForegroundProperty)
+        color=None if brush == DependencyProperty.UnsetValue else str(brush.Color)
+        actual.append((color,run.Text))
+    assert u''.join(item[1] for item in actual)==value, actual
+    expected_runs=[(str(ns['ALPHABET_BRUSHES'][kind].Color) if kind else None, text) for kind,text in model.alphabet_runs(value)]
+    assert actual==expected_runs,(actual,expected_runs)
+
+
+def screenshot(filename):
+    panel=editor.Content
+    width,height=panel.ActualWidth,panel.ActualHeight
+    bitmap=RenderTargetBitmap(int(width+32),int(height+32),96,96,PixelFormats.Pbgra32)
+    background=DrawingVisual(); d=background.RenderOpen(); d.DrawRectangle(editor.Background,None,Rect(0,0,bitmap.PixelWidth,bitmap.PixelHeight))
+    brush=VisualBrush(panel); brush.Stretch=Stretch.Fill; brush.ViewboxUnits=BrushMappingMode.Absolute; brush.Viewbox=Rect(panel.Margin.Left,panel.Margin.Top,width,height)
+    d.DrawRectangle(brush,None,Rect(16,16,width,height)); d.Close(); bitmap.Render(background)
+    encoder=PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap)); stream=FileStream(os.path.join(OUT,filename),FileMode.Create)
+    try: encoder.Save(stream)
+    finally: stream.Close()
+
+
+assert editor.load_table(name),editor.Notice.Text
+editor.TablePicker.SelectedItem=name
+editor.Left=-10000; editor.Top=-10000; editor.Width=1203; editor.Height=763; editor.ShowActivated=False; editor.Show(); render()
+assert editor.AlphabetHighlight.IsChecked==False
+before=editor.raw_rows(); assert before==expected and not editor.dirty()
+block=content(0,2); assert block.Text==before[0][2]
+editor.focus_cell(0,2); render()
+block=content(0,2); cell=cell_container(block)
+assert str(cell.Background.Color)==str(ns['CELL_SELECTED'].Color) and str(block.Foreground.Color)==str(ns['CELL_TEXT'].Color)
+editor.AlphabetHighlight.IsChecked=True; render(); assert_colored(content(0,2), before[0][2])
+assert editor.Grid.Columns[2].OnCopyingCellClipboardContent(editor.Grid.Items[0])==before[0][2]
+assert editor.raw_rows()==before and not editor.dirty()
+editor.AlphabetHighlight.IsChecked=False; render(); block=content(0,2); assert block.Text==before[0][2] and block.Inlines.Count==1
+editor.AlphabetHighlight.IsChecked=True
+assert editor.Grid.BeginEdit(); render(); box=content(0,2)
+assert isinstance(box,TextBox) and str(box.Foreground.Color)==str(ns['CELL_TEXT'].Color)
+assert str(box.Background.Color)=='#FFFFFFFF'
+if hasattr(box,'SelectionTextBrush'): assert str(box.SelectionTextBrush.Color)==str(ns['CELL_TEXT'].Color)
+box.Text=u'Рaз-12, Ёёéß ΩØ'; editor.commit_grid(); render(); assert editor.raw_rows()[0][2]==box.Text
+assert_colored(content(0,2),u'Рaз-12, Ёёéß ΩØ')
+editor.SearchBox.Text=u'Рaз'; editor.find_next(None,None); assert editor.current_position()==(0,2)
+hits=model.find_replace_hits(editor.raw_rows(),u'Рaз',u'Тeст'); assert editor.replace_cells(hits)==1
+render(); assert_colored(content(0,2),u'Тeст-12, Ёёéß ΩØ')
+print('PASS: color toggle, mixed alphabets, native editing, copy, search/replace, unchanged source data; selection contrast')
+
+# Real routed header click; Ctrl and Shift branches are driven with their WPF modifier flags.
+content(0,2)
+header=next(n for n in walk(editor.Grid) if isinstance(n,DataGridColumnHeader) and n.Column==editor.Grid.Columns[2])
+header.RaiseEvent(RoutedEventArgs(ButtonBase.ClickEvent,header)); render()
+assert editor._selected_headers==set([2]) and editor.Grid.SelectedCells.Count==len(rows)
+editor.select_header(editor.Grid.Columns[3],ModifierKeys.Control)
+assert editor._selected_headers==set([2,3]) and editor.Grid.SelectedCells.Count==len(rows)*2
+editor.select_header(editor.Grid.Columns[5],ModifierKeys.Shift)
+assert editor._selected_headers==set([3,4,5]) and editor.Grid.SelectedCells.Count==len(rows)*3
+editor.select_header(editor.Grid.Columns[4],ModifierKeys.Control)
+assert editor._selected_headers==set([3,5]) and editor.Grid.SelectedCells.Count==len(rows)*2
+snapshot=editor.raw_rows(); editor.delete_row(None,None); assert editor.raw_rows()==snapshot
+editor.AlphabetHighlight.IsChecked=False; render(); assert editor.Grid.SelectedCells.Count==len(rows)*2
+editor.AlphabetHighlight.IsChecked=True; render(); assert editor.Grid.SelectedCells.Count==len(rows)*2
+print('PASS: actual header routed click, Ctrl/Shift ranges, row deletion protected, toggle retains selection')
+
+# Compact layout and themed ComboBox, including a real drop-down and a selected item.
+editor.SearchHint.Text='Найдено: 12500'
+for width in (1203,900):
+    editor.Width=width; render()
+    for control in (editor.TablePicker,editor.TableState,editor.FamilySubtitle,editor.AlphabetHighlight,editor.AddColumnButton,editor.DeleteColumnButton,editor.SearchBox,editor.ReplaceButton):
+        point=control.TranslatePoint(Point(0,0),editor)
+        assert point.X>=0 and point.X+control.ActualWidth<=editor.ActualWidth+1, (width,control.Name,point.X,control.ActualWidth)
+    assert editor.Grid.ActualHeight>500, (width,editor.Grid.ActualHeight)
+    frame=editor.TablePicker.Template.FindName('Frame',editor.TablePicker)
+    assert str(frame.Background.Color)=='#FFFFFFFF'
+    shown=[c for c in walk(frame) if isinstance(c,ContentPresenter)]
+    assert shown and shown[0].VerticalAlignment.ToString()=='Center'
+    assert editor.TableState.VerticalAlignment.ToString()=='Center'
+editor.TablePicker.IsDropDownOpen=True; render()
+assert editor.TablePicker.Template.FindName('PART_Popup',editor.TablePicker).IsOpen
+editor.TablePicker.IsDropDownOpen=False; render()
+editor.Width=1203; editor.focus_cell(0,2); editor.notify('Подсветка кириллицы включена.'); editor.SearchHint.Text='Найдено: 1'; render(); screenshot('lookup_compact_alphabet.png')
+editor.select_header(editor.Grid.Columns[3],getattr(ModifierKeys,'None')); render(); screenshot('lookup_selected_column.png')
+print('PASS: compact layout 900/1203px, dropdown opens, chosen text centered, screenshot')
+
+# Actual modal add and guarded deletion. Existing mock transaction verifies the exact imported schema.
+original_dialog=ns['ColumnDialog']
+class AutoColumnDialog(original_dialog):
+    def __init__(self,parent):
+        original_dialog.__init__(self,parent)
+        self.WindowStartupLocation=WindowStartupLocation.Manual; self.Left=-10000; self.Top=-10000; self.ShowActivated=False
+        def confirm():
+            assert self.ColumnType.SelectedIndex==0 and self.UnitPanel.Visibility==Visibility.Collapsed
+            self.ColumnName.Text=self.editor.headers[2].split('##')[0]; self.accept(None,None); assert self.ErrorText.Text
+            self.ColumnName.Text=u'Новое поле'; self.accept(None,None)
+        self.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(confirm))
+ns['ColumnDialog']=AutoColumnDialog
+prior_headers=list(editor.headers); prior_rows=editor.raw_rows(); baseline_headers=list(editor.baseline_headers)
+editor.add_column(None,None); render()
+assert editor.headers==prior_headers+[u'Новое поле##OTHER##'] and editor.raw_rows()==[r+[''] for r in prior_rows]
+assert manager.import_calls==0 and editor.baseline_headers==baseline_headers and editor.dirty()
+class AutoNumericDialog(original_dialog):
+    def __init__(self,parent):
+        original_dialog.__init__(self,parent)
+        self.WindowStartupLocation=WindowStartupLocation.Manual; self.Left=-10000; self.Top=-10000; self.ShowActivated=False
+        def confirm():
+            self.ColumnType.SelectedIndex=next(i for i,(_,kind,_) in enumerate(self.catalog) if kind=='MASS')
+            assert self.UnitPanel.Visibility==Visibility.Visible and self.ColumnUnit.SelectedIndex==-1
+            self.ColumnName.Text=u'Вес'; self.accept(None,None); assert self.ErrorText.Text
+            self.ColumnUnit.SelectedIndex=0; self.accept(None,None)
+        self.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(confirm))
+ns['ColumnDialog']=AutoNumericDialog
+editor.add_column(None,None); render(); assert editor.headers[-1]==u'Вес##MASS##KILOGRAMS'
+for row in editor.active_rows(): row['C{}'.format(len(editor.headers)-1)]='0'
+editor.select_header(editor.Grid.Columns[0],getattr(ModifierKeys,'None')); assert not editor.DeleteColumnButton.IsEnabled
+snapshot=(list(editor.headers),editor.raw_rows()); editor.delete_column(None,None); assert snapshot==(editor.headers,editor.raw_rows())
+editor.select_header(editor.Grid.Columns[1],getattr(ModifierKeys,'None')); assert editor.DeleteColumnButton.IsEnabled
+class Confirm(object):
+    response=ns['MessageBoxResult'].No
+    @staticmethod
+    def Show(*args): return Confirm.response
+ns['MessageBox']=Confirm
+editor.delete_column(None,None); assert snapshot==(editor.headers,editor.raw_rows())
+Confirm.response=ns['MessageBoxResult'].Yes
+editor.delete_column(None,None); render()
+assert editor.headers==snapshot[0][:1]+snapshot[0][2:] and editor.raw_rows()==[r[:1]+r[2:] for r in snapshot[1]]
+assert editor.baseline_headers==baseline_headers and editor.dirty()
+draft=(list(editor.headers),editor.raw_rows()); original_native=copy.deepcopy((manager.native_headers,manager.native_rows))
+manager.corrupt='name'; assert editor.do_apply() is False and transactions[-1].status==Status.RolledBack
+assert original_native==(manager.native_headers,manager.native_rows) and draft==(editor.headers,editor.raw_rows()) and editor.dirty()
+manager.corrupt=None; assert editor.do_apply(),editor.Notice.Text
+assert transactions[-1].status==Status.Committed and not editor.dirty()
+assert editor.baseline_headers==editor.headers and manager.native_headers==editor.headers and manager.native_rows==editor.raw_rows()
+print('PASS: text/mass modal, duplicate rejection, key protected, deletion cancel/confirm, structural apply and exact rollback')
+
+# Enough data to force WPF row and column recycling; only visible display blocks are recolored.
+large=[list(editor.raw_rows()[0]) for _ in range(12500)]
+large[0][1]=u'НачалоStart'; large[-1][1]=u'КонецEnd12'
+editor.baseline_headers=list(editor.headers); editor.baseline=copy.deepcopy(large)
+editor.set_rows(large,list(range(len(large)))); render()
+assert_colored(content(0,1),large[0][1]); assert_colored(content(len(large)-1,1),large[-1][1])
+editor.AlphabetHighlight.IsChecked=False; render(); assert content(0,1).Text==large[0][1]
+editor.AlphabetHighlight.IsChecked=True; render(); assert_colored(content(len(large)-1,1),large[-1][1])
+start=time.time(); editor.select_header(editor.Grid.Columns[1],getattr(ModifierKeys,'None')); elapsed=time.time()-start
+assert editor.Grid.SelectedCells.Count==len(large) and editor.raw_rows()==large and not editor.dirty()
+print('PASS: 12500 rows, recycled content, full-column selection {:.3f}s'.format(elapsed))
+# A schema-only draft is dirty even if there are no data rows, and empty columns remain selectable.
+empty_headers=list(editor.headers); editor.baseline_headers=list(empty_headers); editor.baseline=[]
+editor.set_rows([],[]); render()
+manager.native_headers=copy.deepcopy(empty_headers); manager.csv_headers=copy.deepcopy(empty_headers)
+manager.native_rows=[]; manager.csv_rows=[]
+new_headers,new_rows=model.add_column(editor.headers,[],u'Пустое поле##OTHER##')
+editor.change_columns(new_headers,new_rows); assert editor.raw_rows()==[] and editor.dirty()
+editor.select_header(editor.Grid.Columns[len(new_headers)-1],getattr(ModifierKeys,'None')); assert editor.DeleteColumnButton.IsEnabled
+editor.delete_column(None,None); assert editor.headers==empty_headers and not editor.dirty()
+editor.change_columns(new_headers,new_rows); assert editor.do_apply(),editor.Notice.Text
+assert editor.headers==new_headers and editor.baseline_headers==new_headers and not editor.dirty()
+print('PASS: zero-row header selection, schema-only dirty detection and apply')
+print(OUT); editor.Close()

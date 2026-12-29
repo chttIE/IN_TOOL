@@ -58,10 +58,60 @@
     </Style>
     <Style TargetType="ComboBox">
       <Setter Property="Background" Value="White"/>
+      <Setter Property="Foreground" Value="#182333"/>
       <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="MinHeight" Value="30"/>
-      <Setter Property="Padding" Value="5,3"/>
-      <Setter Property="Margin" Value="0,4,0,6"/>
+      <Setter Property="Padding" Value="7,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <Border x:Name="Frame" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="5">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="26"/></Grid.ColumnDefinitions>
+                  <ToggleButton Grid.ColumnSpan="2" Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                    <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Background="Transparent"/></ControlTemplate></ToggleButton.Template>
+                  </ToggleButton>
+                  <ContentPresenter Grid.Column="0" Margin="{TemplateBinding Padding}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}" IsHitTestVisible="False" ClipToBounds="True"/>
+                  <Path Grid.Column="1" Data="M0,0 L4,4 L8,0" Stroke="#64748B" StrokeThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                </Grid>
+              </Border>
+              <Popup x:Name="PART_Popup" Placement="Bottom" PlacementTarget="{Binding ElementName=Frame}" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False">
+                <Border Background="White" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="4" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                  <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#60A5FA"/></Trigger>
+              <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#2563EB"/></Trigger>
+              <Trigger Property="IsDropDownOpen" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#2563EB"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Frame" Property="Opacity" Value="0.45"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="#182333"/>
+      <Setter Property="Padding" Value="7,5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="ItemFrame" Background="Transparent" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="ItemFrame" Property="Background" Value="#EFF6FF"/></Trigger>
+              <Trigger Property="IsSelected" Value="True"><Setter TargetName="ItemFrame" Property="Background" Value="#DBEAFE"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="ItemFrame" Property="Opacity" Value="0.45"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
     <Style TargetType="TextBox">
       <Setter Property="MinHeight" Value="30"/>
@@ -80,9 +130,6 @@
   </Window.Resources>
 <DockPanel Margin="16" LastChildFill="True">
  <StackPanel DockPanel.Dock="Top">
-  <Grid Margin="0,0,0,10"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-   <StackPanel><TextBlock Text="IN_TOOL · FAMILY" FontSize="10" FontWeight="SemiBold" Foreground="#718096"/><TextBlock Text="Редактор таблиц поиска" FontSize="22" FontWeight="SemiBold"/><TextBlock Name="FamilySubtitle" Text="Семейство" Foreground="#64748B"/></StackPanel>
-  </Grid>
   <Border Name="FamilyBar" Background="White" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,8">
    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="180"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
     <TextBlock Text="Семейство" VerticalAlignment="Center" Margin="0,0,10,0"/>
@@ -91,20 +138,24 @@
     <Button Grid.Column="3" Click="open_family" Content="Открыть семейство" Margin="0"/>
    </Grid>
   </Border>
-  <Border Background="White" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,8">
-   <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+  <Border Background="White" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="6" Padding="8,5" Margin="0,0,0,8">
+   <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
     <TextBlock Text="Таблица" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,10,0"/>
     <ComboBox Name="TablePicker" Grid.Column="1" Margin="0,0,12,0" ToolTip="Выбрать таблицу поиска"/>
     <TextBlock Name="TableState" Grid.Column="2" Text="Таблица не выбрана" Foreground="#64748B" VerticalAlignment="Center"/>
+    <TextBlock Name="FamilySubtitle" Grid.Column="3" Text="Семейство" Foreground="#64748B" VerticalAlignment="Center" Margin="12,0,0,0" MaxWidth="180" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
    </Grid>
   </Border>
-  <Grid Margin="0,0,0,8"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-   <StackPanel Name="TableActions" Orientation="Horizontal">
-    <Button Name="AddRowButton" Click="add_row" ToolTip="Вставить перед выбранной строкой; без выбора — в конец"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M8,2 L8,14 M2,8 L14,8"/><TextBlock Text="Добавить строку"/></StackPanel></Button>
-    <Button Name="DeleteRowButton" Click="delete_row" ToolTip="Удалить выбранные строки"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M3,8 L13,8"/><TextBlock Text="Удалить строку"/></StackPanel></Button>
+  <WrapPanel Margin="0,0,0,8">
+   <StackPanel Name="TableActions" Orientation="Horizontal" Margin="0,0,6,0">
+    <Button Name="AddRowButton" Padding="7,5" Click="add_row" ToolTip="Вставить перед выбранной строкой; без выбора — в конец"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M8,2 L8,14 M2,8 L14,8"/><TextBlock Text="Добавить строку"/></StackPanel></Button>
+    <Button Name="DeleteRowButton" Padding="7,5" Click="delete_row" ToolTip="Удалить выбранные строки"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M3,8 L13,8"/><TextBlock Text="Удалить строку"/></StackPanel></Button>
+    <Button Name="AddColumnButton" Padding="7,5" Click="add_column" ToolTip="Добавить столбец в черновик"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M2,2 L14,2 L14,14 L2,14 Z M6,2 L6,14 M9,8 L13,8 M11,6 L11,10"/><TextBlock Text="Добавить столбец"/></StackPanel></Button>
+    <Button Name="DeleteColumnButton" Padding="7,5" Click="delete_column" ToolTip="Удалить выбранный столбец"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M2,2 L14,2 L14,14 L2,14 Z M6,2 L6,14 M9,8 L13,8"/><TextBlock Text="Удалить столбец"/></StackPanel></Button>
+    <CheckBox Name="AlphabetHighlight" Content="Подсветка кириллицы" IsChecked="False" VerticalAlignment="Center" Margin="5,0,0,0" ToolTip="Кириллица — зелёным, латиница — красным. Цифры и знаки не окрашиваются. Данные не меняются."/>
    </StackPanel>
-   <StackPanel Grid.Column="1" Orientation="Horizontal"><TextBlock Name="SearchHint" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,8,0"/><TextBox Name="SearchBox" Width="170" Margin="0,0,5,0" ToolTip="Поиск по таблице"/><Button Name="SearchButton" Click="find_next" Content="Найти далее" ToolTip="Найти следующее совпадение" Margin="0,0,5,0"/><Button Name="ReplaceButton" Click="open_replace" Content="Заменить…" ToolTip="Найти и заменить (Ctrl+H)" Margin="0"/></StackPanel>
-  </Grid>
+   <StackPanel Orientation="Horizontal"><TextBlock Name="SearchHint" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,8,0" MaxWidth="110" TextTrimming="CharacterEllipsis"/><TextBox Name="SearchBox" Width="140" Margin="0,0,5,0" ToolTip="Поиск по таблице"/><Button Name="SearchButton" Click="find_next" Content="Найти далее" ToolTip="Найти следующее совпадение" Margin="0,0,5,0"/><Button Name="ReplaceButton" Click="open_replace" Content="Заменить…" ToolTip="Найти и заменить (Ctrl+H)" Margin="0"/></StackPanel>
+  </WrapPanel>
  </StackPanel>
  <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
   <StackPanel Name="WorkBox" Visibility="Collapsed" Margin="0,0,0,6">

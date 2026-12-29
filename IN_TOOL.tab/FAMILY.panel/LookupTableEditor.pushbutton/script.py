@@ -11,16 +11,70 @@ clr.AddReference('System.Data')
 clr.AddReference('System.Windows.Forms')
 from System import String, Array, Object, Action
 from System.Data import DataTable, DataRowState
-from System.Windows import MessageBox, MessageBoxButton, MessageBoxResult, Visibility, SystemParameters
+from System.Windows import MessageBox, MessageBoxButton, MessageBoxResult, Visibility, SystemParameters, DependencyProperty, RoutedEventHandler
 from System.Windows.Input import Keyboard, Key, ModifierKeys
 from System.Windows.Media import Brushes, SolidColorBrush, Color
-from System.Windows.Controls import DataGridTextColumn, DataGridEditingUnit, DataGridLength, TextBlock
-from System.Windows.Data import Binding
+from System.Windows.Controls import DataGridTextColumn, DataGridEditingUnit, DataGridLength, DataGridCellInfo, TextBlock, TextBox
+from System.Windows.Controls.Primitives import ButtonBase, DataGridColumnHeader
+from System.Windows.Data import Binding, BindingOperations, BindingMode, MultiBinding, IMultiValueConverter
+from System.Windows.Documents import Run
 from System.Windows.Threading import DispatcherPriority
 from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
 
 import lookup_table as model
 import lookup_excel as excel
+
+
+def frozen_brush(r, g, b):
+    brush = SolidColorBrush(Color.FromRgb(r, g, b)); brush.Freeze()
+    return brush
+
+
+CELL_TEXT = frozen_brush(24, 35, 51)
+CELL_SELECTED = frozen_brush(219, 234, 254)
+CELL_BORDER = frozen_brush(37, 99, 235)
+ALPHABET_BRUSHES = {'cyrillic': frozen_brush(22, 101, 52), 'latin': frozen_brush(185, 28, 28)}
+
+
+class AlphabetDisplayValues(IMultiValueConverter):
+    def Convert(self, values, target_type, parameter, culture):
+        return tuple(values)
+
+    def ConvertBack(self, value, target_types, parameter, culture):
+        raise NotImplementedError()
+
+
+class AlphabetTextColumn(DataGridTextColumn):
+    def __init__(self, checkbox):
+        self.checkbox = checkbox
+
+    def GenerateElement(self, cell, item):
+        block = super(AlphabetTextColumn, self).GenerateElement(cell, item)
+        # Bind the display separately, leaving the inherited editing and clipboard bindings intact.
+        BindingOperations.ClearBinding(block, TextBlock.TextProperty)
+        def render(sender, args):
+            if args.Property != TextBlock.TagProperty or not block.Tag:
+                return
+            value, marked = block.Tag
+            value = '' if value is None or value == DependencyProperty.UnsetValue else unicode(value)
+            if marked != True:
+                block.Inlines.Clear(); block.Text = value
+                return
+            block.Text = value
+            block.Inlines.Clear()
+            for alphabet, text in model.alphabet_runs(value):
+                run = Run(text)
+                if alphabet is not None:
+                    run.Foreground = ALPHABET_BRUSHES[alphabet]
+                block.Inlines.Add(run)
+        Binding.AddTargetUpdatedHandler(block, render)
+        multi = MultiBinding(); multi.Mode = BindingMode.OneWay
+        multi.Converter = AlphabetDisplayValues(); multi.NotifyOnTargetUpdated = True
+        multi.Bindings.Add(Binding(self.Binding.Path.Path))
+        toggle = Binding('IsChecked'); toggle.Source = self.checkbox; multi.Bindings.Add(toggle)
+        BindingOperations.SetBinding(block, TextBlock.TagProperty, multi)
+        return block
+
 
 def show_work(window, message, done=None, total=None):
     window._busy_work = True
@@ -64,7 +118,8 @@ class Editor(forms.WPFWindow):
         self.project = None if doc.IsFamilyDocument else doc
         self.doc = doc if doc.IsFamilyDocument else None
         self.owns_family = False; self._family_id = None; self._updating = False; self._finishing_cell = False
-        self.name = None; self.headers = []; self.baseline = []; self.data = None
+        self.name = None; self.headers = []; self.baseline_headers = []; self.baseline = []; self.data = None
+        self._selected_headers = set(); self._header_anchor = None; self._selecting_header = False
         self.delimiter = ','; self.encoding = 'utf-8'; self.recovered = False; self._family_choices = []
         self.FamilySubtitle.Text = self.doc.OwnerFamily.Name if self.doc else 'Выберите семейство из проекта'
         self.FamilyBar.Visibility = Visibility.Visible if self.project else Visibility.Collapsed
@@ -72,6 +127,8 @@ class Editor(forms.WPFWindow):
         self.FamilySearch.TextChanged += self.filter_families
         self.TablePicker.SelectionChanged += self.open_selected_table
         self.Grid.CellEditEnding += self.cell_edit_ending
+        self.Grid.SelectedCellsChanged += self.on_selected_cells_changed
+        self.Grid.AddHandler(ButtonBase.ClickEvent, RoutedEventHandler(self.select_column), True)
         self.PreviewKeyDown += self.on_key_down; self.Closing += self.on_closing
         if self.project:
             self._family_choices = sorted([(unicode(f.FamilyCategory.Name if f.FamilyCategory else '') + ' · ' + f.Name, f)
@@ -113,7 +170,7 @@ class Editor(forms.WPFWindow):
             new_doc = self.project.EditFamily(family)
             if self.owns_family and self.doc and not self.doc.Close(False): raise ValueError('Не удалось закрыть предыдущую рабочую копию семейства.')
             self.doc = new_doc; self.owns_family = True; self._family_id = family.Id
-            self.name = None; self.data = None; self.baseline = []; self.headers = []
+            self.name = None; self.data = None; self.baseline = []; self.baseline_headers = []; self.headers = []
             self.Grid.ItemsSource = None; self.Grid.Columns.Clear()
             self.FamilySubtitle.Text = family.Name + ' · рабочая копия проекта'
             self.refresh_tables(); self.update_status(); self.notify('Семейство открыто. Выберите таблицу.')
@@ -155,9 +212,12 @@ class Editor(forms.WPFWindow):
     def raw_rows(self):
         return [self.row_values(row) for row in self.active_rows()]
 
+    def baseline_for_schema(self):
+        return self.baseline if self.headers == self.baseline_headers else model.project_rows(self.baseline_headers, self.baseline, self.headers)
+
     def dirty(self):
         self.commit_grid()
-        return self.name is not None and self.raw_rows() != self.baseline
+        return self.name is not None and (self.headers != self.baseline_headers or self.raw_rows() != self.baseline)
 
     def update_status(self, sender=None, args=None, known_rows=None, known_sources=None, flags_ready=False):
         if self._updating: return
@@ -166,11 +226,12 @@ class Editor(forms.WPFWindow):
             active = self.active_rows()
             rows = known_rows if known_rows is not None else [self.row_values(row) for row in active]
             sources = known_sources if known_sources is not None else [int(row[len(self.headers)*2]) for row in active]
-            changed = rows != self.baseline
+            changed = self.headers != self.baseline_headers or rows != self.baseline
             if not changed and sources != list(range(len(rows))):
                 sources = list(range(len(rows)))
                 flags_ready = False
             if not flags_ready:
+                baseline = self.baseline_for_schema()
                 self._updating = True
                 try:
                     for row, values, source in zip(active, rows, sources):
@@ -178,7 +239,7 @@ class Editor(forms.WPFWindow):
                         modified = False
                         if int(data[-1]) != source:
                             data[-1] = source; modified = True
-                        old = self.baseline[source] if source >= 0 else None
+                        old = baseline[source] if source >= 0 else None
                         for i, value in enumerate(values):
                             flag = old is None or value != old[i]
                             if data[2*i+1] != flag:
@@ -196,6 +257,7 @@ class Editor(forms.WPFWindow):
         self.TableActions.IsEnabled = loaded; self.ExportButton.IsEnabled = loaded
         self.ImportButton.IsEnabled = loaded; self.ApplyButton.IsEnabled = loaded; self.ReplaceButton.IsEnabled = loaded
         self.TablePicker.IsEnabled = self.doc is not None
+        self.update_column_actions()
 
     def cell_edit_ending(self, sender, args):
         from System import Action
@@ -220,26 +282,42 @@ class Editor(forms.WPFWindow):
         from System import Boolean, Int32
         from System.Windows import Style, Setter, DataTrigger, Trigger, Thickness
         from System.Windows.Controls import DataGridCell
+        baseline = self.baseline_for_schema()
         self._updating = True
         try:
             self.Grid.ItemsSource = None
+            self._selected_headers.clear(); self._header_anchor = None
             self.data = DataTable(); self.Grid.Columns.Clear()
+            editing = Style(TextBox, DataGridTextColumn.DefaultEditingElementStyle)
+            editing.Setters.Add(Setter(TextBox.BackgroundProperty, Brushes.White))
+            editing.Setters.Add(Setter(TextBox.ForegroundProperty, CELL_TEXT))
+            if hasattr(TextBox, 'SelectionTextBrushProperty'):
+                editing.Setters.Add(Setter(TextBox.SelectionTextBrushProperty, CELL_TEXT))
+                editing.Setters.Add(Setter(TextBox.SelectionBrushProperty, CELL_SELECTED))
+                editing.Setters.Add(Setter(TextBox.SelectionOpacityProperty, 1.0))
+            else:
+                editing.Setters.Add(Setter(TextBox.SelectionBrushProperty, CELL_BORDER))
             for i, header in enumerate(self.headers):
                 key = 'C{}'.format(i); self.data.Columns.Add(key, String)
                 self.data.Columns.Add('Changed{}'.format(i), Boolean).DefaultValue = False
-                col = DataGridTextColumn(); label = TextBlock(); label.Text = header.split('##', 1)[0] or 'Описание'; label.ToolTip = header; col.Header = label; col.Binding = Binding('[' + key + ']'); col.Width = DataGridLength(180)
+                col = AlphabetTextColumn(self.AlphabetHighlight); label = TextBlock(); label.Text = header.split('##', 1)[0] or 'Описание'; label.ToolTip = header; col.Header = label; col.Binding = Binding('[' + key + ']'); col.Width = DataGridLength(180)
                 style = Style(DataGridCell); style.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.Transparent))
-                trigger = DataTrigger(); trigger.Binding = Binding('[Changed{}]'.format(i)); trigger.Value = True
-                trigger.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.LightYellow)); trigger.Setters.Add(Setter(DataGridCell.ForegroundProperty, Brushes.Black)); style.Triggers.Add(trigger)
+                style.Setters.Add(Setter(DataGridCell.ForegroundProperty, CELL_TEXT))
+                style.Setters.Add(Setter(DataGridCell.BorderBrushProperty, Brushes.Transparent))
+                style.Setters.Add(Setter(DataGridCell.BorderThicknessProperty, Thickness(1)))
                 selected = Trigger(); selected.Property = DataGridCell.IsSelectedProperty; selected.Value = True
-                selected.Setters.Add(Setter(DataGridCell.BorderBrushProperty, Brushes.DodgerBlue)); selected.Setters.Add(Setter(DataGridCell.BorderThicknessProperty, Thickness(2))); style.Triggers.Add(selected)
-                col.CellStyle = style; self.Grid.Columns.Add(col)
+                selected.Setters.Add(Setter(DataGridCell.BackgroundProperty, CELL_SELECTED))
+                selected.Setters.Add(Setter(DataGridCell.ForegroundProperty, CELL_TEXT))
+                selected.Setters.Add(Setter(DataGridCell.BorderBrushProperty, CELL_BORDER)); style.Triggers.Add(selected)
+                trigger = DataTrigger(); trigger.Binding = Binding('[Changed{}]'.format(i)); trigger.Value = True
+                trigger.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.LightYellow)); style.Triggers.Add(trigger)
+                col.CellStyle = style; col.EditingElementStyle = editing; self.Grid.Columns.Add(col)
             self.data.Columns.Add('__source', Int32)
-            sources = list(range(len(rows))) if rows == self.baseline else [-1 if x is None else x for x in sources]
+            sources = list(range(len(rows))) if self.headers == self.baseline_headers and rows == self.baseline else [-1 if x is None else x for x in sources]
             self.data.BeginLoadData()
             try:
                 for index, (values, source) in enumerate(zip(rows, sources)):
-                    old = self.baseline[source] if source >= 0 else None
+                    old = baseline[source] if source >= 0 else None
                     fields = []
                     for i,value in enumerate(values):
                         fields.extend((value,old is None or value != old[i]))
@@ -266,7 +344,8 @@ class Editor(forms.WPFWindow):
             show_work(self,'Чтение CSV и проверка структуры…')
             with open(path, 'rb') as stream: headers, rows, delimiter, encoding, recovered = model.read_revit_csv(stream.read(), manager, name, lambda m,d,t: show_work(self,m,d,t), db=DB)
             self.name = name; self.headers = list(headers); self.delimiter = delimiter; self.encoding = encoding; self.recovered = recovered
-            self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))), lambda m,d,t: show_work(self,m,d,t))
+            self.baseline_headers = list(headers); self.baseline = [list(row) for row in rows]
+            self.set_rows(rows, list(range(len(rows))), lambda m,d,t: show_work(self,m,d,t))
             self.notify('Таблица открыта. Границы ячеек подтверждены Revit API.' if recovered else 'Таблица открыта.'); return True
         except Exception as error: self.error(error); return False
         finally:
@@ -304,12 +383,134 @@ class Editor(forms.WPFWindow):
 
     def delete_row(self, sender, args):
         try:
+            if self._selected_headers:
+                raise ValueError('Выбран столбец. Для удаления строк выделите ячейки или заголовки строк.')
             self.commit_grid(); rows = []
             for cell in list(self.Grid.SelectedCells):
                 if hasattr(cell.Item, 'Row') and cell.Item.Row not in rows: rows.append(cell.Item.Row)
             if not rows and hasattr(self.Grid.CurrentCell.Item, 'Row'): rows.append(self.Grid.CurrentCell.Item.Row)
             for row in rows: self.data.Rows.Remove(row)
             self.update_status()
+        except Exception as error: self.error(error)
+
+    def set_selected_headers(self, indexes):
+        self._selected_headers = set(indexes)
+        for i, column in enumerate(self.Grid.Columns):
+            column.Header.Background = CELL_SELECTED if i in self._selected_headers else Brushes.Transparent
+
+    def on_selected_cells_changed(self, sender, args):
+        if self._selecting_header or self._updating: return
+        self._header_anchor = None
+        self.set_selected_headers(set())
+        self.update_column_actions()
+
+    def selected_column_index(self):
+        if len(self._selected_headers) > 1: return -1
+        selected = self.Grid.Columns[next(iter(self._selected_headers))] if self._selected_headers else None
+        for cell in self.Grid.SelectedCells:
+            if selected is not None and selected != cell.Column: return -1
+            selected = cell.Column
+        return self.Grid.Columns.IndexOf(selected) if selected is not None else -1
+
+    def update_column_actions(self):
+        loaded = self.name is not None
+        self.AddColumnButton.IsEnabled = loaded
+        self.DeleteColumnButton.IsEnabled = loaded and len(self.headers) > 2 and self.selected_column_index() > 0
+
+    def select_column(self, sender, args):
+        header = args.OriginalSource
+        if not isinstance(header, DataGridColumnHeader): return
+        args.Handled = True
+        try: self.select_header(header.Column, Keyboard.Modifiers)
+        except Exception as error: self.error(error)
+
+    def select_header(self, column, modifiers):
+        if not self.name or column is None: return
+        index = self.Grid.Columns.IndexOf(column)
+        if index < 0: return
+        self.commit_grid()
+        control = (modifiers & ModifierKeys.Control) == ModifierKeys.Control
+        shift = (modifiers & ModifierKeys.Shift) == ModifierKeys.Shift
+        row, current = self.current_position()
+        anchor = self._header_anchor if self._header_anchor is not None else current if current >= 0 else index
+        indexes = range(min(anchor,index), max(anchor,index)+1) if shift else [index]
+        items = list(self.Grid.Items)
+        selection = self.Grid.SelectedCells
+        headers = set(self._selected_headers) if control else set()
+        self._selecting_header = True
+        try:
+            if control and not shift and index in headers:
+                for cell in list(selection):
+                    if cell.Column == column: selection.Remove(cell)
+                headers.remove(index)
+            else:
+                if not control:
+                    if items:
+                        self.Grid.CurrentCell = DataGridCellInfo(items[max(0, row)], column)
+                    selection.Clear()
+                for i in indexes:
+                    target = self.Grid.Columns[i]
+                    for item in items:
+                        cell = DataGridCellInfo(item, target)
+                        if not selection.Contains(cell): selection.Add(cell)
+                    headers.add(i)
+            self._header_anchor = anchor if shift else index
+            self.set_selected_headers(headers)
+        finally:
+            self._selecting_header = False
+            self.update_column_actions()
+
+    def change_columns(self, headers, rows):
+        # Preserve source row identity, the original baseline and the previous draft on failure.
+        previous_headers, previous_data = self.headers, self.data
+        previous_columns = list(self.Grid.Columns)
+        sources = [int(row[len(self.headers)*2]) for row in self.active_rows()]
+        try:
+            show_work(self,'Обновление структуры таблицы…')
+            self.headers = headers
+            self.set_rows(rows, sources, lambda m,d,t: show_work(self,m,d,t))
+        except Exception:
+            self._updating = True
+            try:
+                self.Grid.ItemsSource = None; self.Grid.Columns.Clear()
+                self.headers = previous_headers; self.data = previous_data
+                for column in previous_columns: self.Grid.Columns.Add(column)
+                self.Grid.ItemsSource = previous_data.DefaultView
+            finally: self._updating = False
+            self.update_status()
+            raise
+        finally: hide_work(self)
+
+    def add_column(self, sender, args):
+        if not self.name: return
+        try:
+            self.commit_grid()
+            dialog = ColumnDialog(self)
+            if dialog.ShowDialog() != True: return
+            row, _ = self.current_position()
+            headers, rows = model.add_column(self.headers, self.raw_rows(), dialog.header)
+            self.change_columns(headers, rows)
+            if rows: self.focus_cell(max(0, row), len(headers)-1)
+            else: self.select_header(self.Grid.Columns[len(headers)-1], getattr(ModifierKeys, 'None'))
+            self.notify('Столбец добавлен в черновик. Заполните значения перед применением.')
+        except Exception as error: self.error(error)
+
+    def delete_column(self, sender, args):
+        if not self.name: return
+        try:
+            self.commit_grid()
+            index = self.selected_column_index()
+            if index < 1:
+                raise ValueError('Выберите один столбец данных. Первый столбец нельзя удалить.')
+            rows = self.raw_rows()
+            headers, reduced_rows = model.remove_column(self.headers, rows, index)
+            if any(row[index] != '' for row in rows) or self.headers[index] in self.baseline_headers:
+                message = 'Удалить столбец «{}» из черновика?\nБудут удалены его значения. Проверьте связанные формулы size_lookup перед применением.'.format(self.headers[index].split('##',1)[0])
+                if MessageBox.Show(message, 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return
+            row, _ = self.current_position()
+            self.change_columns(headers, reduced_rows)
+            if reduced_rows: self.focus_cell(max(0, row), min(index,len(headers)-1))
+            self.notify('Столбец удалён из черновика.')
         except Exception as error: self.error(error)
 
     def import_path(self, path):
@@ -322,8 +523,8 @@ class Editor(forms.WPFWindow):
                 headers, rows, _, _ = model.parse_csv(data, self.headers)
             model.validate_import(self.name, self.headers, path, headers)
             show_work(self,'Сравнение с исходной таблицей…')
-            sources = model.align_rows(self.baseline, rows)
-            if self.raw_rows() != self.baseline and MessageBox.Show('Заменить текущий черновик импортированными данными?', 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return False
+            sources = model.align_rows(self.baseline_for_schema(), rows)
+            if (self.headers != self.baseline_headers or self.raw_rows() != self.baseline) and MessageBox.Show('Заменить текущий черновик импортированными данными?', 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return False
             self.set_rows(rows, sources, lambda m,d,t: show_work(self,m,d,t)); self.notify('Файл загружен в черновик.'); return True
         except Exception as error: self.error(error); return False
         finally: hide_work(self)
@@ -372,7 +573,7 @@ class Editor(forms.WPFWindow):
             if not manager or not manager.HasSizeTable(self.name): raise ValueError('Таблица больше не доступна.')
             show_work(self,'Подготовка таблицы…')
             model.validate_headers(self.headers); rows = self.raw_rows()
-            if rows == self.baseline:
+            if self.headers == self.baseline_headers and rows == self.baseline:
                 self.notify('Изменений нет.'); return True
             separator = model.safe_revit_separator(self.headers, rows, self.delimiter) if self.recovered else self.delimiter
             data = model.encode_csv(self.headers, rows, separator, self.encoding)
@@ -398,6 +599,7 @@ class Editor(forms.WPFWindow):
     def apply(self, sender, args): self.do_apply()
 
     def mark_applied(self, rows):
+        self.baseline_headers = list(self.headers)
         self.baseline = [list(row) for row in rows]
         if len(rows) < 64:
             self.update_status(known_rows=rows)
@@ -435,6 +637,7 @@ class Editor(forms.WPFWindow):
         rows = snapshot if snapshot is not None else self.raw_rows()
         active = self.active_rows()
         sources = [int(row[len(self.headers)*2]) for row in active]
+        baseline = self.baseline_for_schema()
         grouped = {}
         for r,c,value,_ in hits:
             if rows[r][c] != value:
@@ -457,7 +660,7 @@ class Editor(forms.WPFWindow):
                     row = active[r]
                     data = row.ItemArray
                     source = sources[r]
-                    old = self.baseline[source] if source >= 0 else None
+                    old = baseline[source] if source >= 0 else None
                     for c,value in changes:
                         data[2*c] = value
                         data[2*c+1] = old is None or value != old[c]
@@ -513,6 +716,42 @@ class Editor(forms.WPFWindow):
             elif args.Key == Key.Enter: self.apply(sender, args); args.Handled = True
         elif args.Key == Key.Enter and self.SearchBox.IsKeyboardFocusWithin:
             self.find_next(sender, args); args.Handled = True
+
+
+class ColumnDialog(forms.WPFWindow):
+    def __init__(self, editor):
+        forms.WPFWindow.__init__(self, 'column.xaml')
+        self.Owner = editor
+        self.Resources.MergedDictionaries.Add(editor.Resources)
+        self.ConfirmButton.Style = editor.Resources['Primary']
+        self.editor = editor; self.header = None
+        self.catalog = model.column_type_catalog(DB)
+        self.ColumnType.ItemsSource = [label if kind in ('OTHER','NUMBER') else '{}  ({})'.format(label,kind) for label,kind,_ in self.catalog]
+        self.ColumnType.SelectionChanged += self.type_changed
+        self.ColumnType.SelectedIndex = 0
+        self.ColumnName.Focus()
+
+    def type_changed(self, sender, args):
+        selected = self.ColumnType.SelectedIndex
+        if selected < 0: return
+        _, kind, units = self.catalog[selected]
+        self.UnitPanel.Visibility = Visibility.Collapsed if kind in ('OTHER','NUMBER') else Visibility.Visible
+        self.ColumnUnit.ItemsSource = ['{}  ({})'.format(label,code) if label else code for label,code in units]
+        self.ColumnUnit.SelectedIndex = 0 if kind in ('OTHER','NUMBER') else -1
+
+    def accept(self, sender, args):
+        try:
+            selected = self.ColumnType.SelectedIndex
+            if selected < 0: raise ValueError('Выберите тип данных.')
+            _, kind, units = self.catalog[selected]
+            index = self.ColumnUnit.SelectedIndex
+            if index < 0: raise ValueError('Выберите единицу измерения.')
+            header = model.new_column_header(self.ColumnName.Text,kind,units[index][1],self.catalog)
+            model.validate_headers(self.editor.headers + [header])
+            self.header = header; self.DialogResult = True
+        except Exception as error: self.ErrorText.Text = unicode(error)
+
+    def cancel(self, sender, args): self.DialogResult = False
 
 
 class ReplaceDialog(forms.WPFWindow):

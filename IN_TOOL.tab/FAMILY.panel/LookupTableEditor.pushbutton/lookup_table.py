@@ -9,9 +9,28 @@ import io
 import os
 import re
 import sys
+import unicodedata
+from itertools import groupby
 
 PY2 = sys.version_info[0] == 2
 text_type = unicode if PY2 else str
+
+
+def alphabet_runs(value):
+    """Group contiguous letters by alphabet; preserve every original character."""
+    def tagged():
+        kind = None
+        for char in value:
+            category = unicodedata.category(char)
+            if category.startswith('L'):
+                name = unicodedata.name(char, '')
+                kind = 'cyrillic' if 'CYRILLIC' in name else 'latin' if 'LATIN' in name else None
+            elif not category.startswith('M'):
+                kind = None
+            # A decomposed accent belongs to its preceding letter, not a separate run.
+            yield kind, char
+    return [(kind, ''.join(char for _, char in group))
+            for kind, group in groupby(tagged(), lambda part: part[0])]
 
 
 def table_name(name):
@@ -392,6 +411,93 @@ def validate_headers(headers):
         if parts[0].lower() in names:
             raise ValueError('Повторяющееся имя столбца: ' + parts[0])
         names.append(parts[0].lower())
+
+
+def column_type_catalog(db):
+    """Use Revit's catalog tokens, not a hardcoded list of physical quantities."""
+    fixed = [('Текст', 'OTHER', [('', '')]), ('Число', 'NUMBER', [('', 'GENERAL')])]
+    utils = db.UnitUtils
+    labels = getattr(db, 'LabelUtils', None)
+    modern = hasattr(utils, 'GetAllMeasurableSpecs') and hasattr(utils, 'GetTypeCatalogStringForSpec')
+    if modern:
+        specs = utils.GetAllMeasurableSpecs()
+        number = db.SpecTypeId.Number
+        spec_token = utils.GetTypeCatalogStringForSpec
+        unit_token = utils.GetTypeCatalogStringForUnit
+        valid_units = utils.GetValidUnits
+        is_valid = utils.IsValidUnit
+        spec_label = getattr(labels, 'GetLabelForSpec', None)
+        unit_label = getattr(labels, 'GetLabelForUnit', None)
+    elif hasattr(utils, 'GetValidUnitTypes'):
+        specs = utils.GetValidUnitTypes()
+        number = db.UnitType.UT_Number
+        spec_token = unit_token = utils.GetTypeCatalogString
+        valid_units = utils.GetValidDisplayUnits
+        is_valid = utils.IsValidDisplayUnit
+        spec_label = unit_label = getattr(labels, 'GetLabelFor', None)
+    else:
+        return fixed
+
+    def token(getter, identity):
+        value = text_type(getter(identity) or '').strip()
+        return value if value and not re.search(r'[\x00-\x1f\x7f]|##', value) else ''
+
+    def label(getter, identity, code):
+        try: return text_type(getter(identity) or code) if getter else code
+        except Exception: return code
+
+    catalog = {}; fixed_types = set(kind for _, kind, _ in fixed)
+    for spec in specs:
+        if spec == number: continue
+        try:
+            kind = token(spec_token, spec)
+            if not kind or kind.upper() in fixed_types: continue
+            units = {}
+            for unit in valid_units(spec):
+                try:
+                    code = token(unit_token, unit)
+                    if code and is_valid(spec, unit):
+                        units[code] = label(unit_label, unit, code)
+                except Exception: continue  # unsupported catalog unit
+            if units:
+                caption = label(spec_label, spec, kind)
+                previous = catalog.get(kind)
+                if previous: previous[1].update(units)
+                else: catalog[kind] = (caption, units)
+        except Exception: continue  # unsupported catalog spec
+    result = [(caption, kind, sorted([(unit_caption, code) for code, unit_caption in units.items()], key=lambda pair: pair[0].lower()))
+              for kind, (caption, units) in catalog.items()]
+    return fixed + sorted(result, key=lambda group: (group[0].lower(), group[1]))
+
+
+def new_column_header(name, kind, unit, catalog):
+    name = name.strip()
+    if not any(k == kind and any(code == unit for _, code in units) for _, k, units in catalog):
+        raise ValueError('Выберите совместимые тип величины и единицу Revit.')
+    header = name + '##' + kind + '##' + unit
+    validate_headers(['', header])
+    return header
+
+
+def add_column(headers, rows, header):
+    result = list(headers) + [header]
+    validate_headers(result)
+    return result, [list(row) + [''] for row in rows]
+
+
+def remove_column(headers, rows, index):
+    if not 0 < index < len(headers):
+        raise ValueError('Первый столбец описания нельзя удалить.')
+    result = list(headers[:index]) + list(headers[index+1:])
+    validate_headers(result)
+    return result, [list(row[:index]) + list(row[index+1:]) for row in rows]
+
+
+def project_rows(original_headers, rows, headers):
+    # Compare values by header identity, not shifted column offsets after schema editing.
+    indexes = dict((header, i) for i, header in enumerate(original_headers))
+    columns = [indexes.get(header) for header in headers]
+    return [[row[index] if index is not None else None for index in columns] for row in rows]
 
 
 def apply_table(doc, db, name, path, verify=None):
