@@ -264,7 +264,7 @@ class Editor(forms.WPFWindow):
             show_work(self,'Получение таблицы из Revit…')
             if not manager.ExportSizeTable(name, path): raise ValueError('Не удалось экспортировать таблицу.')
             show_work(self,'Чтение CSV и проверка структуры…')
-            with open(path, 'rb') as stream: headers, rows, delimiter, encoding, recovered = model.read_revit_csv(stream.read(), manager, name, lambda m,d,t: show_work(self,m,d,t))
+            with open(path, 'rb') as stream: headers, rows, delimiter, encoding, recovered = model.read_revit_csv(stream.read(), manager, name, lambda m,d,t: show_work(self,m,d,t), db=DB)
             self.name = name; self.headers = list(headers); self.delimiter = delimiter; self.encoding = encoding; self.recovered = recovered
             self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))), lambda m,d,t: show_work(self,m,d,t))
             self.notify('Таблица открыта. Границы ячеек подтверждены Revit API.' if recovered else 'Таблица открыта.'); return True
@@ -380,7 +380,7 @@ class Editor(forms.WPFWindow):
             with open(path, 'wb') as stream: stream.write(data)
             def verify(imported):
                 show_work(self,'Контрольный экспорт Revit…')
-                model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows)
+                model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows, db=DB)
             show_work(self,'Импорт таблицы в Revit…')
             model.apply_table(self.doc, DB, self.name, path, verify)
             if self.project:

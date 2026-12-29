@@ -65,27 +65,35 @@ def _equal_cell(header, a, b):
 def _native_row(table, row_index, headers, fields, separator):
     if table is None or table.NumberOfColumns != len(headers) or row_index >= table.NumberOfRows:
         return None
-    result = []
-    offset = 0
-    for i, header in enumerate(headers):
-        expected = table.AsValueString(row_index, i)
-        expected = '' if expected is None else text_type(expected)
-        if offset >= len(fields):
-            return None
-        # A quoted cell already occupies one CSV field; an unquoted cell may
-        # occupy several. Only join if the actual Revit cell confirms its value.
-        if _equal_cell(header, fields[offset], expected):
-            result.append(fields[offset]); offset += 1
-            continue
-        count = expected.count(separator) + 1
-        candidate = separator.join(fields[offset:offset+count])
-        if count <= 1 or offset + count > len(fields) or candidate != expected:
-            return None
-        result.append(candidate); offset += count
-    return result if offset == len(fields) else None
+    expected = []
+    for i in range(len(headers)):
+        value = table.AsValueString(row_index, i)
+        expected.append('' if value is None else text_type(value))
+    memo = {}
+    def partitions(col, offset):
+        key = (col, offset)
+        if key in memo: return memo[key]
+        if col == len(headers): return [[]] if offset == len(fields) else []
+        if offset >= len(fields): return []
+        parts = headers[col].split('##')
+        numeric = len(parts) == 3 and parts[1].upper() in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE')
+        counts = (1, 2) if numeric and separator == ',' else ((1,) if numeric else tuple(sorted(set((1, expected[col].count(separator) + 1)))))
+        found = []
+        for count in counts:
+            if offset + count > len(fields): continue
+            candidate = separator.join(fields[offset:offset + count])
+            if not _equal_cell(headers[col], candidate, expected[col]): continue
+            for tail in partitions(col + 1, offset + count):
+                found.append([candidate] + tail)
+                if len(found) == 2: break
+            if len(found) == 2: break
+        memo[key] = found
+        return found
+    matches = partitions(0, 0)
+    return matches[0] if len(matches) == 1 else None
 
 
-def parse_csv(data, expected_headers=None, native_table=None, repaired=None):
+def parse_csv(data, expected_headers=None, native_table=None, repaired=None, native_headers=None):
     text, encoding = decode_csv(data)
     # The header, not the values (which can contain decimal commas), identifies
     # the separator of a Revit lookup table.
@@ -96,7 +104,9 @@ def parse_csv(data, expected_headers=None, native_table=None, repaired=None):
             if expected_headers is not None and header == list(expected_headers):
                 candidates = [separator]
                 break
-            if len(header) > 1 and all(len(cell.split('##')) == 3 for cell in header[1:]):
+            if native_headers is not None and len(header) == len(native_headers):
+                candidates.append(separator)
+            elif native_headers is None and len(header) > 1 and all(len(cell.split('##')) == 3 for cell in header[1:]):
                 candidates.append(separator)
         except csv.Error:
             continue
@@ -105,6 +115,8 @@ def parse_csv(data, expected_headers=None, native_table=None, repaired=None):
     elif len(candidates) > 1:
         raise ValueError('Неоднозначный разделитель CSV. Проверьте заголовки.')
     else:
+        if native_headers is not None:
+            raise CsvWidthError('Экспорт CSV и исходная таблица Revit имеют разные размеры; восстановление отменено.')
         try:
             delimiter = csv.Sniffer().sniff(text[:4096], delimiters=',;\t|:').delimiter
         except csv.Error:
@@ -118,11 +130,11 @@ def parse_csv(data, expected_headers=None, native_table=None, repaired=None):
         row = _decoded_row(raw)
         if headers is None:
             headers = row
-            if not any(headers):
+            if not any(headers) and native_headers is None:
                 raise ValueError('CSV не содержит заголовков')
             continue
         if len(row) != len(headers):
-            restored = _native_row(native_table, len(rows), headers, row, delimiter)
+            restored = _native_row(native_table, len(rows), native_headers or headers, row, delimiter)
             if restored is None:
                 raise CsvWidthError('CSV: строка {} (конец записи), ожидалось {} столбцов, найдено {}. '
                                     'Разделитель: {!r}. Проверьте кавычки, лишние разделители и пропущенные ячейки.'.format(
@@ -151,26 +163,89 @@ class _NativeCache(object):
         return self.cells[key]
 
 
-def read_revit_csv(data, manager, name, progress=None):
+def _native_schema(table, db):
+    result = ['']
+    utils = db.UnitUtils
+    for col in range(1, table.NumberOfColumns):
+        header = table.GetColumnHeader(col)
+        if header is None: raise ValueError('Недоступны метаданные Revit в столбце {}.'.format(col + 1))
+        try:
+            name = text_type(header.Name or '')
+            if not name.strip(): raise ValueError('Пустое имя заголовка Revit.')
+            modern = hasattr(header, 'GetSpecTypeId')
+            spec = header.GetSpecTypeId() if modern else header.UnitType
+            unit = header.GetUnitTypeId() if modern else header.DisplayUnitType
+            if modern:
+                empty_spec = not text_type(spec.TypeId)
+                empty_unit = not text_type(unit.TypeId)
+                number = spec == db.SpecTypeId.Number
+                string_type = getattr(db.SpecTypeId, 'String', None)
+                text_id = getattr(string_type, 'Text', None)
+                text_spec = text_id is not None and spec == text_id
+            else:
+                empty_spec = spec == db.UnitType.UT_Undefined
+                empty_unit = unit == db.DisplayUnitType.DUT_UNDEFINED
+                number = spec == db.UnitType.UT_Number
+                text_spec = False
+            if (empty_spec or text_spec) and empty_unit:
+                kind, unit_name = 'OTHER', ''
+            elif number and empty_unit:
+                kind, unit_name = 'NUMBER', 'GENERAL'
+            else:
+                valid = utils.IsValidUnit(spec, unit) if modern else utils.IsValidDisplayUnit(spec, unit)
+                if not valid: raise ValueError('Несовместимые единицы Revit.')
+                if modern:
+                    kind = text_type(utils.GetTypeCatalogStringForSpec(spec))
+                    unit_name = text_type(utils.GetTypeCatalogStringForUnit(unit))
+                else:
+                    kind = text_type(utils.GetTypeCatalogString(spec))
+                    unit_name = text_type(utils.GetTypeCatalogString(unit))
+                if number: kind, unit_name = 'NUMBER', 'GENERAL'
+            if kind.upper() not in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE', 'OTHER'):
+                raise ValueError('Неизвестный тип Revit.')
+            result.append(name + '##' + kind + '##' + unit_name)
+        finally:
+            dispose = getattr(header, 'Dispose', None)
+            if dispose: dispose()
+    validate_headers(result)
+    return result
+
+
+def read_revit_csv(data, manager, name, progress=None, db=None):
     table = manager.GetSizeTable(name)
     if table is None:
         raise ValueError('Таблица Revit недоступна.')
     try:
         native = _NativeCache(table)
         repaired = [False]
+        native_headers = _native_schema(table, db) if db is not None else None
         try:
-            headers, rows, delimiter, encoding = parse_csv(data, native_table=native, repaired=repaired)
+            headers, rows, delimiter, encoding = parse_csv(data, native_table=native, repaired=repaired, native_headers=native_headers)
         except CsvWidthError as failure:
             raise CsvWidthError(text_type(failure) + ' Revit API не подтвердил границы ячеек; данные не изменены.')
         for col in range(1, len(headers)):
             parts = headers[col].split('##')
-            if len(parts) != 3:
-                raise ValueError('Некорректные метаданные заголовка в столбце {}.'.format(col+1))
-            native_header = table.GetColumnHeader(col)
-            native_name = None if native_header is None else native_header.Name
-            if native_name is None or not text_type(native_name).strip():
-                raise ValueError('Пустое имя заголовка Revit в столбце {}.'.format(col+1))
-            corrected = text_type(native_name) + '##' + parts[1] + '##' + parts[2]
+            if native_headers is not None:
+                native_parts = native_headers[col].split('##')
+                if len(parts) < 3: parts += [''] * (3 - len(parts))
+                if len(parts) != 3:
+                    raise ValueError('Некорректные метаданные заголовка в столбце {}.'.format(col+1))
+                for index in (1, 2):
+                    if parts[index] and parts[index].upper() != native_parts[index].upper():
+                        raise ValueError('Метаданные CSV и Revit различаются в столбце {}.'.format(col+1))
+                corrected = native_parts[0] + '##' + (parts[1] or native_parts[1]) + '##' + (parts[2] or native_parts[2])
+            else:
+                if len(parts) != 3:
+                    raise ValueError('Некорректные метаданные заголовка в столбце {}.'.format(col+1))
+                native_header = table.GetColumnHeader(col)
+                try:
+                    native_name = None if native_header is None else native_header.Name
+                    if native_name is None or not text_type(native_name).strip():
+                        raise ValueError('Пустое имя заголовка Revit в столбце {}.'.format(col+1))
+                    corrected = text_type(native_name) + '##' + parts[1] + '##' + parts[2]
+                finally:
+                    dispose = getattr(native_header, 'Dispose', None)
+                    if dispose: dispose()
             if corrected != headers[col]: repaired[0] = True
             headers[col] = corrected
         validate_headers(headers)
@@ -206,12 +281,20 @@ def safe_revit_separator(headers, rows, preferred):
     raise ValueError('Не найден безопасный разделитель CSV для Revit. Экспортируйте Excel; семейство не изменено.')
 
 
-def verify_recovered_export(manager, name, path, headers, rows):
+def verify_recovered_export(manager, name, path, headers, rows, db=None):
     if not manager.ExportSizeTable(name, path):
         raise ValueError('Revit не подтвердил контрольный экспорт; изменения отменены.')
     with open(path, 'rb') as stream:
-        actual_headers, actual_rows, _, _, _ = read_revit_csv(stream.read(), manager, name)
-    if list(headers) != list(actual_headers) or len(rows) != len(actual_rows):
+        actual_headers, actual_rows, _, _, _ = read_revit_csv(stream.read(), manager, name, db=db)
+    same_schema = len(headers) == len(actual_headers) and headers[0] == actual_headers[0]
+    if same_schema:
+        for expected, actual in zip(headers[1:], actual_headers[1:]):
+            left, right = expected.split('##'), actual.split('##')
+            if (len(left) != 3 or len(right) != 3 or left[0] != right[0] or
+                    left[1].upper() != right[1].upper() or left[2].upper() != right[2].upper()):
+                same_schema = False
+                break
+    if not same_schema or len(rows) != len(actual_rows):
         raise ValueError('После импорта изменилась структура таблицы; изменения отменены.')
     for i, (expected, actual) in enumerate(zip(rows, actual_rows)):
         for j, (a, b) in enumerate(zip(expected, actual)):

@@ -14,6 +14,90 @@ excel_spec.loader.exec_module(excel)
 
 
 class ModelTests(unittest.TestCase):
+    def test_native_schema_recovery_and_disposal(self):
+        class Id:
+            def __init__(self, value): self.TypeId = value
+        number, empty, text = Id('number'), Id(''), Id('text')
+        class Spec:
+            Number = number
+            class String: Text = text
+        class Utils:
+            @staticmethod
+            def IsValidUnit(spec, unit): return spec.TypeId == 'length' and unit.TypeId == 'mm'
+            @staticmethod
+            def GetTypeCatalogStringForSpec(spec): return 'LENGTH'
+            @staticmethod
+            def GetTypeCatalogStringForUnit(unit): return 'MILLIMETERS'
+        class DB:
+            SpecTypeId = Spec
+            UnitUtils = Utils
+        class Header:
+            def __init__(self, name, spec, unit): self.Name, self.spec, self.unit, self.disposed = name, spec, unit, False
+            def GetSpecTypeId(self): return self.spec
+            def GetUnitTypeId(self): return self.unit
+            def Dispose(self): self.disposed = True
+        class Table:
+            NumberOfColumns, NumberOfRows = 3, 1
+            def __init__(self): self.headers = [Header('N', number, empty), Header('Text', text, empty)]; self.disposed = False
+            def GetColumnHeader(self, col): return self.headers[col-1]
+            def AsValueString(self, row, col): return ['1', '1', 'Airvent'][col]
+            def Dispose(self): self.disposed = True
+        class Manager:
+            def __init__(self): self.table = Table()
+            def GetSizeTable(self, name): return self.table
+        for raw in (b',,ADSK_##OTHER##\n1,1.000000,Airvent\n', b',,\n1,1,Airvent\n', b',N,Text##OTHER##\n1,1,Airvent\n', b',N##NUMBER,Text##OTHER##\n1,1,Airvent\n', b',N##NUMBER##GENERAL,Text##OTHER##\n1,1,Airvent\n'):
+            manager = Manager()
+            headers, rows, _, _, _ = model.read_revit_csv(raw, manager, 'T', db=DB)
+            self.assertEqual(headers, ['', 'N##NUMBER##GENERAL', 'Text##OTHER##'])
+            self.assertEqual(rows[0][2], 'Airvent')
+            self.assertTrue(manager.table.disposed and all(h.disposed for h in manager.table.headers))
+        manager = Manager()
+        with self.assertRaises(ValueError):
+            model.read_revit_csv(b',N##LENGTH##MM,Text##OTHER##\n1,1,Airvent\n', manager, 'T', db=DB)
+        self.assertTrue(manager.table.disposed and all(h.disposed for h in manager.table.headers))
+        with self.assertRaises(ValueError): model.parse_csv(b',,\n1,1,Airvent\n')
+
+    def test_legacy_native_schema(self):
+        class UnitType:
+            UT_Undefined, UT_Number = 'undefined', 'number'
+        class DisplayUnitType:
+            DUT_UNDEFINED = 'undefined'
+        class Utils:
+            @staticmethod
+            def IsValidDisplayUnit(spec, unit): return (spec, unit) == ('length', 'mm')
+            @staticmethod
+            def GetTypeCatalogString(value): return {'length': 'LENGTH', 'mm': 'MILLIMETERS'}[value]
+        class DB:
+            pass
+        DB.UnitType, DB.DisplayUnitType, DB.UnitUtils = UnitType, DisplayUnitType, Utils
+        class Header:
+            def __init__(self, name, spec, unit): self.Name, self.UnitType, self.DisplayUnitType, self.disposed = name, spec, unit, False
+            def Dispose(self): self.disposed = True
+        class Table:
+            NumberOfColumns = 4
+            def __init__(self): self.headers = [Header('N', 'number', 'undefined'), Header('L', 'length', 'mm'), Header('T', 'undefined', 'undefined')]
+            def GetColumnHeader(self, col): return self.headers[col-1]
+        table = Table()
+        self.assertEqual(model._native_schema(table, DB), ['', 'N##NUMBER##GENERAL', 'L##LENGTH##MILLIMETERS', 'T##OTHER##'])
+        self.assertTrue(all(header.disposed for header in table.headers))
+        table.headers[1].DisplayUnitType = 'bad'
+        with self.assertRaises(ValueError): model._native_schema(table, DB)
+        self.assertTrue(table.headers[1].disposed)
+
+    def test_native_decimal_partition(self):
+        class Table:
+            NumberOfColumns, NumberOfRows = 2, 1
+            def AsValueString(self, row, col): return ['x', '1'][col]
+        headers = ['', 'N##NUMBER##GENERAL']
+        self.assertEqual(model._native_row(Table(), 0, headers, ['x', '1', '00'], ','), ['x', '1,00'])
+        self.assertIsNone(model._native_row(Table(), 0, headers, ['x', '1', '02'], ','))
+        class MixedTable:
+            NumberOfColumns, NumberOfRows = 3, 1
+            def AsValueString(self, row, col): return ['x,y', '1', 'a,b'][col]
+        headers = ['', 'N##NUMBER##GENERAL', 'T##OTHER##']
+        self.assertEqual(model._native_row(MixedTable(), 0, headers, ['x,y', '1', '00', 'a,b'], ','), ['x,y', '1,00', 'a,b'])
+        self.assertEqual(model._native_row(MixedTable(), 0, headers, ['x', 'y', '1', '00', 'a,b'], ','), ['x,y', '1,00', 'a,b'])
+
     def test_legacy_availability_class_is_generated(self):
         manifest=(path.parent/'bundle.yaml').read_text(encoding='utf8')
         self.assertIn('context: zero-doc', manifest)
@@ -183,6 +267,27 @@ class ModelTests(unittest.TestCase):
                 model.verify_recovered_export(manager,'Table',filename,h,[['x','1','different']])
             with self.assertRaises(ValueError):
                 model.safe_revit_separator(h,[['x','1','a,b;c:d|e']],',')
+
+    def test_verification_schema_casing_and_corruption(self):
+        import tempfile
+        from unittest.mock import patch
+        expected = ['Description', 'N##NUMBER##GENERAL', 'T##OTHER##']
+        rows = [['x', '1', 'text']]
+        class Manager:
+            def ExportSizeTable(self, name, path):
+                pathlib.Path(path).write_bytes(b'export')
+                return True
+        with tempfile.TemporaryDirectory() as folder:
+            filename = str(pathlib.Path(folder) / 'verify.csv')
+            def verify(headers):
+                with patch.object(model, 'read_revit_csv', return_value=(headers, rows, ',', 'utf-8', False)):
+                    model.verify_recovered_export(Manager(), 'T', filename, expected, rows)
+            verify(['Description', 'N##number##general', 'T##other##'])
+            for headers in (['description', 'N##NUMBER##GENERAL', 'T##OTHER##'],
+                            ['Description', 'n##NUMBER##GENERAL', 'T##OTHER##'],
+                            ['Description', 'N##LENGTH##GENERAL', 'T##OTHER##'],
+                            ['Description', 'N##NUMBER##OTHER', 'T##OTHER##']):
+                with self.assertRaises(ValueError): verify(headers)
 
     def test_native_authority_and_progress(self):
         headers=['Описание','ADSK_Наименование##other##','Размер_А##number##general']
