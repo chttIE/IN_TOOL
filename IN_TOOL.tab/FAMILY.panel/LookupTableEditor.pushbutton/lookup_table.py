@@ -87,7 +87,15 @@ class CsvWidthError(ValueError):
     pass
 
 
-class ImportEncodingError(ValueError):
+class ImportFormatError(ValueError):
+    """Only a known encoding/separator error can justify a new transaction."""
+
+
+class ImportSeparatorError(ImportFormatError):
+    """Revit rejected the header separator before returning a table."""
+
+
+class ImportEncodingError(ImportFormatError):
     """The native import returned recognizable UTF-8 bytes interpreted as ANSI."""
 
 
@@ -399,15 +407,49 @@ def encode_csv(headers, rows, delimiter=',', encoding='utf-8'):
     return text.encode(encoding)
 
 
-REVIT_CSV_ENCODINGS = ('utf-8-sig', 'utf-16')
+REVIT_CSV_ENCODINGS = ('utf-8-sig', 'utf-16', 'cp1251')
 
 
-def encode_revit_csv(headers, rows, delimiter=',', encoding='utf-8-sig'):
-    # Autodesk REVIT-153006: Revit 2021.1+ recognizes Unicode CSV only with a BOM.
-    # The source export's encoding is not evidence that the importer understands it.
+def encode_revit_csv(headers, rows, delimiter=',', encoding='utf-8-sig', for_import=False):
+    # Autodesk REVIT-153006: Unicode CSV requires a signature; native Revit 2022
+    # also accepts strict ANSI CP1251. The source export's encoding is not proof
+    # of what the importer will accept.
     if encoding not in REVIT_CSV_ENCODINGS:
-        raise ValueError('Для CSV Revit необходима кодировка Unicode с BOM.')
-    return encode_csv(headers, rows, delimiter, encoding)
+        raise ValueError('Неподдерживаемая кодировка CSV Revit.')
+    # Revit requires the header line to START with its delimiter. A retained
+    # invisible U+FEFF or a label before the delimiter causes InvalidHeaderSeparator.
+    # Only the descriptive header is ignored; the first column's values are intact.
+    if for_import and headers:
+        headers = [''] + list(headers[1:])
+    data = encode_csv(headers, rows, delimiter, encoding)
+    if encoding == 'cp1251':
+        # Never submit a lossy ANSI candidate (including on IronPython).
+        if data.decode(encoding) != encode_csv(headers, rows, delimiter, 'utf-8').decode('utf-8'):
+            raise UnicodeError('Кодировка Windows-1251 не сохраняет все символы таблицы.')
+    return data
+
+
+def alternate_revit_separator(headers, rows, preferred):
+    # One alternative only, with no possible conflict in header or cell contents.
+    present = set(char for row in [headers]+rows for value in row for char in value if char in ',;:|')
+    return next((s for s in (',', ';', '|', ':') if s != preferred and s not in present), None)
+
+
+def revit_import_formats(headers, rows, preferred, version=None):
+    # Maximum six imports: three encodings on the original delimiter and one
+    # safe alternative. ANSI is considered only when it preserves every character.
+    canonical_headers = [''] + list(headers[1:])
+    alternate = alternate_revit_separator(canonical_headers, rows, preferred)
+    # Autodesk recommends UTF-16 BOM for releases before the 2021.1 fix.
+    # VersionNumber reliably identifies 2020 and earlier, but not 2021.0/1.
+    version = text_type(version or '')
+    legacy = bool(re.match(r'^\d{4}$', version)) and int(version) < 2021
+    encodings = ['utf-16', 'cp1251', 'utf-8-sig'] if legacy else list(REVIT_CSV_ENCODINGS)
+    try:
+        encode_revit_csv(headers, rows, preferred, 'cp1251', for_import=True)
+    except UnicodeError:
+        encodings.remove('cp1251')
+    return [(sep, enc) for sep in (preferred, alternate) if sep is not None for enc in encodings]
 
 
 def find_replace_hits(rows, query, replacement='', match_case=False, whole_cell=False, scope=None):
@@ -577,16 +619,20 @@ def apply_table(doc, db, name, path, verify=None):
         if not manager.RemoveSizeTable(name):
             raise Exception('Не удалось заменить таблицу')
         info = db.FamilySizeTableErrorInfo()
-        if not manager.ImportSizeTable(doc, path, info) or not manager.HasSizeTable(name):
-            raise Exception('Ошибка импорта: {} (строка {}, столбец {}, заголовок {})'.format(
-                info.FamilySizeTableErrorType, info.InvalidRowIndex, info.InvalidColumnIndex, info.InvalidHeaderText))
+        imported = manager.ImportSizeTable(doc, path, info)
+        if not imported or not manager.HasSizeTable(name):
+            error = 'Ошибка импорта: {} (строка {}, столбец {}, заголовок {})'.format(
+                info.FamilySizeTableErrorType, info.InvalidRowIndex, info.InvalidColumnIndex, info.InvalidHeaderText)
+            if not imported and text_type(info.FamilySizeTableErrorType) == 'InvalidHeaderSeparator':
+                raise ImportSeparatorError(error)
+            raise Exception(error)
         if verify is not None:
             verify(manager)
         if tx.Commit() != db.TransactionStatus.Committed:
             raise Exception('Revit не подтвердил транзакцию')
         started = False
-    except ImportEncodingError:
-        # Only a proven rollback may permit a second, differently encoded import.
+    except ImportFormatError:
+        # Only a proven rollback may permit a second, differently formatted import.
         try:
             if started and tx.GetStatus() == db.TransactionStatus.Started:
                 tx.RollBack()

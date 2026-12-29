@@ -78,7 +78,7 @@ class Manager(object):
         self.native_headers=copy.deepcopy(headers); self.native_rows=copy.deepcopy(rows)
         self.csv_headers=copy.deepcopy(exported_headers); self.csv_rows=copy.deepcopy(exported_rows)
         self.failure=None; self.corrupt=None; self.tables=[]; self.export_calls=0; self.import_calls=0; self.existing=True
-        self.export_encoding='utf-8-sig'; self.imported_encodings=[]; self.ignore_utf8_bom=False; self.rollback_pending=False
+        self.export_encoding='utf-8-sig'; self.imported_encodings=[]; self.ignore_utf8_bom=False; self.rollback_pending=False; self.reject_format=None; self.reject_nonempty_first=False; self.import_formats=[]
     def GetAllSizeTableNames(self): return [u'Я_Вторая', name]
     def HasSizeTable(self,value): return self.existing and value==name
     def GetSizeTable(self,value):
@@ -100,7 +100,13 @@ class Manager(object):
         else:
             self.imported_encodings.append('ansi')
             raw=raw.decode('cp1251','replace').encode('utf-8-sig')
-        h,r,_,_=model.parse_csv(raw)
+        h,r,sep,_=model.parse_csv(raw)
+        encoding=self.imported_encodings[-1]; self.import_formats.append((sep, encoding))
+        reason = self.reject_format(sep,encoding) if self.reject_format else None
+        if self.reject_nonempty_first and h[0]: reason='InvalidHeaderSeparator'
+        if reason:
+            info.FamilySizeTableErrorType=reason; info.InvalidRowIndex=-1; info.InvalidColumnIndex=-1; info.InvalidHeaderText=''
+            return False
         self.csv_headers=copy.deepcopy(h); self.csv_rows=copy.deepcopy(r)
         self.native_headers=copy.deepcopy(h); self.native_rows=copy.deepcopy(r); self.existing=True
         if self.corrupt=='value': self.native_rows[0][2]='CORRUPTED_NATIVE_ONLY'
@@ -412,7 +418,7 @@ except model.ImportEncodingError:
     assert transactions[-1].status==Status.RolledBack and manager.imported_encodings==['ansi']
     assert manager.native_headers==enc_headers and manager.native_rows==enc_rows
 assert editor.do_apply(),editor.Notice.Text
-assert manager.imported_encodings==['ansi','utf-8-sig'] and manager.native_headers==enc_headers and manager.native_rows==enc_draft and not editor.dirty()
+assert manager.imported_encodings==['ansi','utf-8-sig'] and manager.native_headers==['']+enc_headers[1:] and manager.native_rows==enc_draft and not editor.dirty()
 class CsvSaveDialog(object):
     def ShowDialog(self):
         self.FileName=os.path.join(OUT,model.table_name(name)+'.csv'); return True
@@ -424,16 +430,59 @@ assert exported_csv.startswith(codecs.BOM_UTF8) and model.parse_csv(exported_csv
 enc_draft=prepare_encoding_trial(ignore_utf8=True); tx_start=len(transactions)
 assert editor.do_apply(),editor.Notice.Text
 assert manager.imported_encodings==['utf-8-sig','utf-16'] and [tx.status for tx in transactions[tx_start:]]==[Status.RolledBack,Status.Committed]
-assert manager.native_headers==enc_headers and manager.native_rows==enc_draft and not editor.dirty()
+assert manager.native_headers==['']+enc_headers[1:] and manager.native_rows==enc_draft and not editor.dirty()
 # ASCII metadata cannot trigger the header branch; test the verifier's exact text-cell detection.
 enc_draft=prepare_encoding_trial(ignore_utf8=True,ascii_headers=True); ascii_schema=list(editor.headers); tx_start=len(transactions)
 assert editor.do_apply(),editor.Notice.Text
 assert manager.imported_encodings==['utf-8-sig','utf-16'] and [tx.status for tx in transactions[tx_start:]]==[Status.RolledBack,Status.Committed]
-assert manager.native_headers==ascii_schema and manager.native_rows==enc_draft and not editor.dirty()
+assert manager.native_headers==['']+ascii_schema[1:] and manager.native_rows==enc_draft and not editor.dirty()
 enc_draft=prepare_encoding_trial(ignore_utf8=True,pending=True); tx_start=len(transactions)
 assert not editor.do_apply() and u'Повтор импорта запрещён' in editor.Notice.Text
 assert manager.imported_encodings==['utf-8-sig'] and len(transactions)==tx_start+1 and transactions[-1].status==Status.Pending and editor.dirty()
 print('PASS: actual Cyrillic mojibake from unmarked UTF-8 reproduces; signed CSV export + UTF-8 BOM apply exact; UTF-16 BOM fallback on headers or text only after rollback; no retry when rollback unconfirmed')
+
+# Real Revit 2022 requires an empty first header. U+FEFF plus BOM reproduced
+# InvalidHeaderSeparator in the native API; the canonical writer fixes that case.
+for first in (u'\ufeff', u'Описание'):
+    enc_draft=prepare_encoding_trial(); editor.headers[0]=first; editor.baseline_headers[0]=first
+    manager.reject_nonempty_first=True; tx_start=len(transactions)
+    assert editor.do_apply(),editor.Notice.Text
+    assert manager.native_headers==['']+enc_headers[1:] and manager.native_rows==enc_draft
+    assert manager.imported_encodings==['utf-8-sig'] and len(transactions)==tx_start+1
+    assert transactions[-1].status==Status.Committed
+# Real native error now triggers confirmed rollback and an exact alternative.
+enc_draft=prepare_encoding_trial(); manager.reject_format=lambda sep,enc: 'InvalidHeaderSeparator' if enc=='utf-8-sig' else None; tx_start=len(transactions)
+assert editor.do_apply(),editor.Notice.Text
+assert manager.imported_encodings==['utf-8-sig','utf-16'] and [tx.status for tx in transactions[tx_start:]]==[Status.RolledBack,Status.Committed]
+assert manager.native_rows==enc_draft
+enc_draft=prepare_encoding_trial(); editor.data.Rows[4]['C2']=u'Клапан Ёж'; enc_draft=copy.deepcopy(editor.raw_rows())
+manager.reject_format=lambda sep,enc: 'InvalidHeaderSeparator' if enc!='ansi' else None; tx_start=len(transactions)
+assert editor.do_apply(),editor.Notice.Text
+assert manager.imported_encodings==['utf-8-sig','utf-16','ansi'] and [tx.status for tx in transactions[tx_start:]]==[Status.RolledBack,Status.RolledBack,Status.Committed]
+assert manager.native_rows==enc_draft
+# Revit 2020 gets the Autodesk-recommended UTF-16 BOM first, without a
+# speculative failed UTF-8 import; fallback still requires a proven rollback.
+doc.Application=Obj(); doc.Application.VersionNumber='2020'
+try:
+    enc_draft=prepare_encoding_trial(); editor.data.Rows[4]['C2']=u'Клапан Ёж'; enc_draft=copy.deepcopy(editor.raw_rows()); tx_start=len(transactions)
+    manager.reject_format=lambda sep,enc: 'InvalidHeaderSeparator' if enc=='utf-16' else None
+    assert editor.do_apply(),editor.Notice.Text
+    assert manager.imported_encodings==['utf-16','ansi'] and [tx.status for tx in transactions[tx_start:]]==[Status.RolledBack,Status.Committed]
+    assert manager.native_rows==enc_draft
+finally:
+    del doc.Application
+enc_draft=prepare_encoding_trial(); orig=editor.delimiter
+manager.reject_format=lambda sep,enc: 'InvalidHeaderSeparator' if sep==orig else None; tx_start=len(transactions)
+assert editor.do_apply(),editor.Notice.Text
+assert manager.imported_encodings==['utf-8-sig','utf-16','utf-8-sig'] and len(set(sep for sep,enc in manager.import_formats))==2
+assert manager.native_rows==enc_draft
+enc_draft=prepare_encoding_trial(pending=True); manager.reject_format=lambda sep,enc:'InvalidHeaderSeparator'; tx_start=len(transactions)
+assert not editor.do_apply() and u'Повтор импорта запрещён' in editor.Notice.Text
+assert len(transactions)==tx_start+1 and transactions[-1].status==Status.Pending and editor.dirty()
+enc_draft=prepare_encoding_trial(); manager.reject_format=lambda sep,enc:'InvalidHeader'; tx_start=len(transactions)
+assert not editor.do_apply() and len(transactions)==tx_start+1 and transactions[-1].status==Status.RolledBack and editor.dirty()
+print('PASS: canonical first header, exact native separator error fallback, strict ANSI, safe alternate delimiter, unrelated errors and unconfirmed rollback stop')
+
 editor.notify(''); manager.reset(); assert editor.load_table(name),editor.Notice.Text
 
 # Enough data to force WPF row and column recycling; only visible display blocks are recolored.

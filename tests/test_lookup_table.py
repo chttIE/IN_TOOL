@@ -41,6 +41,32 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(model.encode_revit_csv(headers, rows).startswith(codecs.BOM_UTF8))
         with self.assertRaises(ValueError): model.encode_revit_csv(headers, rows, ',', 'cp1251')
 
+    def test_native_import_format_canonical_first_header_and_strict_ansi(self):
+        import codecs
+        headers = ['\ufeff', 'Производитель_Запорный клапан##OTHER##']
+        rows = [['RLV DN14', 'Русский Ёж']]
+        for original in ('\ufeff', 'Описание', ''):
+            h = [original, headers[1]]
+            previous = model.encode_revit_csv(h, rows)
+            if original: self.assertEqual(model.parse_csv(previous)[0][0], original)
+            for encoding in model.REVIT_CSV_ENCODINGS:
+                data = model.encode_revit_csv(h, rows, ';', encoding, for_import=True)
+                self.assertTrue(data.decode(encoding).startswith(';'))
+                self.assertEqual(model.parse_csv(data)[:2], (['', h[1]], rows))
+        self.assertEqual(model.revit_import_formats(headers, rows, ';'), [
+            (';', 'utf-8-sig'), (';', 'utf-16'), (';', 'cp1251'),
+            (',', 'utf-8-sig'), (',', 'utf-16'), (',', 'cp1251')])
+        self.assertEqual(model.revit_import_formats(headers, rows, ';', '2020'), [
+            (';', 'utf-16'), (';', 'cp1251'), (';', 'utf-8-sig'),
+            (',', 'utf-16'), (',', 'cp1251'), (',', 'utf-8-sig')])
+        self.assertEqual(model.revit_import_formats(headers, rows, ';', '2022'),
+                         model.revit_import_formats(headers, rows, ';'))
+        non_ansi = [['RLV DN14', 'Ω']]
+        self.assertNotIn('cp1251', [enc for _,enc in model.revit_import_formats(headers, non_ansi, ',')])
+        self.assertEqual(model.revit_import_formats(headers, [['RLV DN14', 'a;b:c|d']], ','), [
+            (',', 'utf-8-sig'), (',', 'utf-16'), (',', 'cp1251')])
+        with self.assertRaises(ValueError): model.encode_revit_csv(headers, rows, ',', 'utf-8')
+
     def test_encoding_mismatch_requires_exact_mojibake_evidence(self):
         original = 'Производитель_Запорный клапан'
         self.assertTrue(model.is_utf8_mojibake(original, original.encode('utf-8').decode('cp1251')))
@@ -288,6 +314,42 @@ class ModelTests(unittest.TestCase):
         table.headers[1].DisplayUnitType = 'bad'
         with self.assertRaises(ValueError): model._native_schema(table, DB)
         self.assertTrue(table.headers[1].disposed)
+
+    def test_legacy_lossy_export_recovers_only_from_live_native_schema(self):
+        class UnitType:
+            UT_Undefined, UT_Number = 'undefined', 'number'
+        class DisplayUnitType:
+            DUT_UNDEFINED = 'undefined'
+        class DB:
+            pass
+        DB.UnitType, DB.DisplayUnitType, DB.UnitUtils = UnitType, DisplayUnitType, object()
+        class Header:
+            def __init__(self, name, spec):
+                self.Name, self.UnitType = name, spec
+                self.DisplayUnitType = 'undefined'
+            def Dispose(self): pass
+        names = ['\u0410', '\u0411'] + ['ADSK_\u0412{}'.format(i) for i in range(5)]
+        native_headers = [''] + [name + '##NUMBER##GENERAL' for name in names[:2]] + [name + '##OTHER##' for name in names[2:]]
+        native_rows = [[str(i), '1', '0', '\u041a\u043b\u0430\u043f\u0430\u043d', 'Model {}'.format(i), '000{}'.format(i), '\u0422\u0435\u0441\u0442', 'Type {}'.format(i)] for i in range(20)]
+        class Table:
+            NumberOfColumns, NumberOfRows = 8, 20
+            def GetColumnHeader(self, col): return Header(names[col-1], 'number' if col<=2 else 'undefined')
+            def AsValueString(self, row, col): return native_rows[row][col]
+            def Dispose(self): pass
+        class Manager:
+            def GetSizeTable(self, name): return Table()
+        lost_rows = [[value.encode('ascii','ignore').decode('ascii') for value in row] for row in native_rows]
+        raw = model.encode_csv(['','','']+['ADSK_']*5, lost_rows)
+        headers, rows, sep, _, recovered = model.read_revit_csv(raw, Manager(), 'Synthetic', db=DB)
+        self.assertTrue(recovered)
+        self.assertEqual(headers, native_headers)
+        self.assertEqual(rows, native_rows)
+        edited = [list(row) for row in rows]
+        edited[7][4] = 'Model updated'
+        for encoding in model.REVIT_CSV_ENCODINGS:
+            written = model.encode_revit_csv(headers, edited, sep, encoding, for_import=True)
+            self.assertEqual(model.parse_csv(written)[:2], (native_headers, edited))
+        self.assertEqual(sum(a!=b for before, after in zip(rows, edited) for a,b in zip(before, after)),1)
 
     def test_native_decimal_partition(self):
         class Table:

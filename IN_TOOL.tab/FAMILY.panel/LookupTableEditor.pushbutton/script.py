@@ -637,20 +637,31 @@ class Editor(forms.WPFWindow):
                 self.notify('Изменений нет.'); return True
             separator = model.safe_revit_separator(self.headers, rows, self.delimiter) if self.recovered else self.delimiter
             folder = tempfile.mkdtemp()
-            for i, encoding in enumerate(model.REVIT_CSV_ENCODINGS):
+            version = getattr(getattr(self.doc, 'Application', None), 'VersionNumber', None)
+            formats = model.revit_import_formats(self.headers, rows, separator, version)
+            failures = []
+            separator_rejected = False
+            for i, (candidate_separator, encoding) in enumerate(formats):
+                if candidate_separator != separator and not separator_rejected:
+                    break
                 attempt = os.path.join(folder, str(i)); os.mkdir(attempt)
                 path = os.path.join(attempt, model.table_name(self.name) + '.csv')
-                data = model.encode_revit_csv(self.headers, rows, separator, encoding)
+                data = model.encode_revit_csv(self.headers, rows, candidate_separator, encoding, for_import=True)
                 with open(path, 'wb') as stream: stream.write(data)
                 def verify(imported):
                     show_work(self,'Контрольный экспорт Revit…')
                     model.verify_recovered_export(imported, self.name, os.path.join(attempt, 'verify.csv'), self.headers, rows, db=DB)
-                show_work(self,'Импорт таблицы в Revit…' if i == 0 else 'Повтор импорта в UTF-16 с BOM…')
+                label = '{} / {!r}'.format(encoding, candidate_separator)
+                show_work(self,'Импорт таблицы в Revit…' if i == 0 else 'Повтор импорта: {}…'.format(label))
                 try:
                     model.apply_table(self.doc, DB, self.name, path, verify)
+                    failures = []
                     break
-                except model.ImportEncodingError:
-                    if i == len(model.REVIT_CSV_ENCODINGS)-1: raise
+                except model.ImportFormatError as failure:
+                    if isinstance(failure, model.ImportSeparatorError): separator_rejected = True
+                    failures.append('{}: {}'.format(label, failure))
+            if failures:
+                raise ValueError('Не удалось импортировать таблицу. Все попытки отменены.\n' + '\n'.join(failures))
             if self.project:
                 show_work(self,'Загрузка семейства в проект…')
                 if self.doc.LoadFamily(self.project, SafeLoadOptions(self.doc.OwnerFamily.Name)) is None:
