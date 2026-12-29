@@ -48,11 +48,16 @@ class CsvWidthError(ValueError):
     pass
 
 
+def is_numeric_header(header):
+    parts = header.split('##')
+    return (len(parts) == 3 and bool(parts[1].strip()) and
+            bool(parts[2].strip()) and parts[1].strip().upper() != 'OTHER')
+
+
 def _equal_cell(header, a, b):
     if a == b:
         return True
-    parts = header.split('##')
-    if len(parts) != 3 or parts[1].upper() not in ('NUMBER','LENGTH','AREA','VOLUME','ANGLE'):
+    if not is_numeric_header(header):
         return False
     try:
         # Never round numbers or turn text descriptions into numeric keys.
@@ -75,8 +80,7 @@ def _native_row(table, row_index, headers, fields, separator):
         if key in memo: return memo[key]
         if col == len(headers): return [[]] if offset == len(fields) else []
         if offset >= len(fields): return []
-        parts = headers[col].split('##')
-        numeric = len(parts) == 3 and parts[1].upper() in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE')
+        numeric = is_numeric_header(headers[col])
         counts = (1, 2) if numeric and separator == ',' else ((1,) if numeric else tuple(sorted(set((1, expected[col].count(separator) + 1)))))
         found = []
         for count in counts:
@@ -169,6 +173,7 @@ def _native_schema(table, db):
     for col in range(1, table.NumberOfColumns):
         header = table.GetColumnHeader(col)
         if header is None: raise ValueError('Недоступны метаданные Revit в столбце {}.'.format(col + 1))
+        name, spec, unit, kind, unit_name = '', None, None, '', ''
         try:
             name = text_type(header.Name or '')
             if not name.strip(): raise ValueError('Пустое имя заголовка Revit.')
@@ -195,15 +200,21 @@ def _native_schema(table, db):
                 valid = utils.IsValidUnit(spec, unit) if modern else utils.IsValidDisplayUnit(spec, unit)
                 if not valid: raise ValueError('Несовместимые единицы Revit.')
                 if modern:
-                    kind = text_type(utils.GetTypeCatalogStringForSpec(spec))
-                    unit_name = text_type(utils.GetTypeCatalogStringForUnit(unit))
+                    kind = utils.GetTypeCatalogStringForSpec(spec)
+                    unit_name = utils.GetTypeCatalogStringForUnit(unit)
                 else:
-                    kind = text_type(utils.GetTypeCatalogString(spec))
-                    unit_name = text_type(utils.GetTypeCatalogString(unit))
+                    kind = utils.GetTypeCatalogString(spec)
+                    unit_name = utils.GetTypeCatalogString(unit)
+                if not kind or not unit_name or not text_type(kind).strip() or not text_type(unit_name).strip():
+                    raise ValueError('Пустой токен каталога Revit.')
+                kind, unit_name = text_type(kind), text_type(unit_name)
+                if kind.strip().upper() == 'OTHER':
+                    raise ValueError('Недопустимый числовой токен OTHER.')
                 if number: kind, unit_name = 'NUMBER', 'GENERAL'
-            if kind.upper() not in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE', 'OTHER'):
-                raise ValueError('Неизвестный тип Revit.')
             result.append(name + '##' + kind + '##' + unit_name)
+        except Exception as failure:
+            raise ValueError('Метаданные Revit в столбце {} ({}): spec={!s}, unit={!s}, catalog={!r}##{!r}: {}'.format(
+                col + 1, name, getattr(spec, 'TypeId', spec), getattr(unit, 'TypeId', unit), kind, unit_name, failure))
         finally:
             dispose = getattr(header, 'Dispose', None)
             if dispose: dispose()
@@ -257,8 +268,7 @@ def read_revit_csv(data, manager, name, progress=None, db=None):
                 native.cells.pop((i, j), None)
                 actual = '' if actual is None else text_type(actual)
                 if not _equal_cell(headers[j], value, actual):
-                    parts = headers[j].split('##')
-                    if j and parts[1].upper() in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE'):
+                    if j and is_numeric_header(headers[j]):
                         raise ValueError('Числовое значение CSV и Revit различается: строка {}, столбец {}.'.format(i+2, j+1))
                     row[j] = actual
                     repaired[0] = True
@@ -377,8 +387,8 @@ def validate_headers(headers):
         if (len(parts) != 3 or not parts[0].strip() or not parts[1].strip() or
                 (parts[1].strip().upper() != 'OTHER' and not parts[2].strip())):
             raise ValueError('Заголовок должен иметь вид Имя##ТИП##ЕДИНИЦЫ: ' + header)
-        if parts[1].upper() not in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE', 'OTHER'):
-            raise ValueError('Неизвестный тип столбца: ' + parts[1])
+        if any(re.search(r'[\x00-\x1f\x7f]', part) for part in parts):
+            raise ValueError('Недопустимые символы в заголовке: ' + header)
         if parts[0].lower() in names:
             raise ValueError('Повторяющееся имя столбца: ' + parts[0])
         names.append(parts[0].lower())

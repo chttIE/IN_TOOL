@@ -14,6 +14,124 @@ excel_spec.loader.exec_module(excel)
 
 
 class ModelTests(unittest.TestCase):
+    def test_catalog_types_and_roundtrip(self):
+        class Id:
+            def __init__(self, value): self.TypeId = value
+        empty, number = Id(''), Id('number')
+        class Spec:
+            Number = number
+        class Utils:
+            @staticmethod
+            def IsValidUnit(spec, unit): return unit.TypeId == 'unit'
+            @staticmethod
+            def GetTypeCatalogStringForSpec(spec): return spec.TypeId
+            @staticmethod
+            def GetTypeCatalogStringForUnit(unit): return 'CATALOG UNIT'
+        class DB:
+            SpecTypeId, UnitUtils = Spec, Utils
+        class Header:
+            def __init__(self, name, kind): self.Name, self.kind, self.disposed = name, kind, False
+            def GetSpecTypeId(self): return Id(self.kind)
+            def GetUnitTypeId(self): return Id('unit')
+            def Dispose(self): self.disposed = True
+        kinds = ['LENGTH'] * 4 + ['HVAC FLOW', 'PIPING FLOW', 'MASS', 'PRESSURE', 'CURRENCY', 'FUTURE TYPE']
+        class Table:
+            NumberOfColumns, NumberOfRows = 12, 9
+            def __init__(self):
+                self.headers = [Header('C{}'.format(i), kind) for i, kind in enumerate(kinds)] + [Header('Code', '')]
+                self.headers[-1].GetSpecTypeId = lambda: empty
+                self.headers[-1].GetUnitTypeId = lambda: empty
+                self.disposed = False
+            def GetColumnHeader(self, col): return self.headers[col-1]
+            def AsValueString(self, row, col):
+                return ('description {:03}'.format(row) if col == 0 else ('00{}'.format(row) if col == 11 else '1'))
+            def Dispose(self): self.disposed = True
+        class Manager:
+            def __init__(self): self.table = Table()
+            def GetSizeTable(self, name): return self.table
+        manager = Manager()
+        headers = model._native_schema(manager.table, DB)
+        rows = [[manager.table.AsValueString(r, c) for c in range(12)] for r in range(9)]
+        rows[0][7] = '1.000'
+        csv_data = model.encode_csv(headers, rows)
+        parsed_headers, parsed_rows, _, _, _ = model.read_revit_csv(csv_data, manager, 'BVR-R', db=DB)
+        self.assertEqual((parsed_headers, parsed_rows), (headers, rows))
+        self.assertTrue(manager.table.disposed and all(h.disposed for h in manager.table.headers))
+        self.assertEqual(excel.parse_xlsx(excel.encode_xlsx(headers, rows), headers), (headers, rows))
+        self.assertTrue(model._equal_cell('M##MASS##KG', '1,000', '1'))
+        self.assertFalse(model._equal_cell('M##MASS##KG', '2', '1'))
+        self.assertFalse(model._equal_cell('Code##OTHER##', '001', '1'))
+        self.assertFalse(model._equal_cell('', '001', '1'))
+        rows[0][7] = '2'
+        with self.assertRaisesRegex(ValueError, 'Числовое'):
+            model.read_revit_csv(model.encode_csv(headers, rows), Manager(), 'BVR-R', db=DB)
+        for invalid in ('', 'bad'):
+            table = Table()
+            if invalid == '': table.headers[0].kind = ''
+            else: table.headers[0].GetUnitTypeId = lambda: Id('bad')
+            table.headers[0].Name = 'Диаметр'
+            with self.assertRaisesRegex(ValueError, 'столбце 2.*spec=.*unit=.*catalog=') as error:
+                model._native_schema(table, DB)
+            self.assertIn('Диаметр', str(error.exception))
+            self.assertIn('unit=' + ('unit' if invalid == '' else 'bad'), str(error.exception))
+            if invalid: self.assertIn('spec=LENGTH', str(error.exception))
+            self.assertTrue(table.headers[0].disposed)
+        with self.assertRaises(ValueError): model.validate_headers(['', 'Bad##MASS\nX##KG'])
+
+    def test_catalog_decimal_partition_and_verification(self):
+        class Table:
+            NumberOfColumns, NumberOfRows = 3, 1
+            def AsValueString(self, row, col): return ['quoted,text', '1', '001'][col]
+        headers = ['', 'Flow##PIPING FLOW##UNIT', 'Code##OTHER##']
+        self.assertEqual(model._native_row(Table(), 0, headers, ['quoted,text', '1', '000', '001'], ','),
+                         ['quoted,text', '1,000', '001'])
+        self.assertIsNone(model._native_row(Table(), 0, headers, ['quoted,text', '2', '000', '001'], ','))
+        class Ambiguous:
+            NumberOfColumns, NumberOfRows = 2, 1
+            def AsValueString(self, row, col): return ['1', '0'][col]
+        self.assertIsNone(model._native_row(Ambiguous(), 0, ['First##MASS##KG', 'Flow##MASS##KG'], ['1', '0', '0'], ','))
+        import tempfile
+        class Manager:
+            def ExportSizeTable(self, name, filename):
+                with open(filename, 'wb') as stream: stream.write(b'export')
+                return True
+        original = model.read_revit_csv
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                filename = str(pathlib.Path(temp) / 'verify.csv')
+                model.read_revit_csv = lambda *a, **k: (headers, [['quoted,text', '1.000', '001']], ',', 'utf-8', False)
+                model.verify_recovered_export(Manager(), 'T', filename, headers, [['quoted,text', '1', '001']])
+                model.read_revit_csv = lambda *a, **k: (headers, [['quoted,text', '2', '001']], ',', 'utf-8', False)
+                with self.assertRaises(ValueError):
+                    model.verify_recovered_export(Manager(), 'T', filename, headers, [['quoted,text', '1', '001']])
+                model.read_revit_csv = lambda *a, **k: (['', 'Flow##MASS##UNIT', 'Code##OTHER##'], [['quoted,text', '1', '001']], ',', 'utf-8', False)
+                with self.assertRaises(ValueError):
+                    model.verify_recovered_export(Manager(), 'T', filename, headers, [['quoted,text', '1', '001']])
+        finally:
+            model.read_revit_csv = original
+
+    def test_legacy_additional_catalog_types(self):
+        class UT: UT_Undefined, UT_Number = 'undefined', 'number'
+        class DU: DUT_UNDEFINED = 'undefined'
+        class Utils:
+            @staticmethod
+            def IsValidDisplayUnit(spec, unit): return unit == 'unit'
+            @staticmethod
+            def GetTypeCatalogString(value): return 'UNIT' if value == 'unit' else value
+        class DB: UnitType, DisplayUnitType, UnitUtils = UT, DU, Utils
+        class Header:
+            Name, DisplayUnitType = 'Value', 'unit'
+            def __init__(self, kind): self.UnitType, self.disposed = kind, False
+            def Dispose(self): self.disposed = True
+        class Table:
+            NumberOfColumns = 2
+            def __init__(self, kind): self.header = Header(kind)
+            def GetColumnHeader(self, col): return self.header
+        for kind in ('MASS', 'PIPING FLOW', 'PRESSURE', 'CURRENCY', 'FUTURE TYPE'):
+            table = Table(kind)
+            self.assertEqual(model._native_schema(table, DB), ['', 'Value##{}##UNIT'.format(kind)])
+            self.assertTrue(table.header.disposed)
+
     def test_native_schema_recovery_and_disposal(self):
         class Id:
             def __init__(self, value): self.TypeId = value
