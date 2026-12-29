@@ -13,6 +13,9 @@ class ExtensionLayoutTests(unittest.TestCase):
             installed.mkdir()
             shutil.copy(root / 'extension.json', installed)
             shutil.copytree(root / 'IN_TOOL.tab', installed / 'IN_TOOL.tab')
+            shutil.copytree(root / 'lib', installed / 'lib')
+            for name in ('__init__.py', 'wpf.xaml', 'README.md'):
+                self.assertTrue((installed / 'lib' / 'style' / name).is_file(), name)
             self.assertFalse((root / 'IN_TOOL.extension').exists())
             self.assertEqual(json.loads((installed / 'extension.json').read_text(encoding='utf-8'))['name'], 'IN_TOOL')
             service = installed / 'IN_TOOL.tab' / 'SERVICE.panel'

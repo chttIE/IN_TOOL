@@ -1,20 +1,20 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Добавить столбец" Width="440" SizeToContent="Height" ResizeMode="NoResize"
-        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Background="#F3F5F8"
-        FontFamily="Segoe UI" FontSize="13" Foreground="#182333"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Background="{DynamicResource IN_TOOL.Brush.Window}"
+        FontFamily="{DynamicResource IN_TOOL.Font.Family}" FontSize="{DynamicResource IN_TOOL.Font.Size}" Foreground="{DynamicResource IN_TOOL.Brush.Text}"
         FocusManager.FocusedElement="{Binding ElementName=ColumnName}">
   <StackPanel Margin="16">
     <TextBlock Text="Название столбца" FontWeight="SemiBold"/>
     <TextBox Name="ColumnName" Margin="0,4,0,10"/>
     <TextBlock Text="Тип данных" FontWeight="SemiBold"/>
-    <ComboBox Name="ColumnType" Margin="0,4,0,10"/>
+    <ComboBox Name="ColumnType" AutomationProperties.Name="Тип данных" Margin="0,4,0,10"/>
     <StackPanel Name="UnitPanel" Visibility="Collapsed">
       <TextBlock Text="Единица измерения Revit" FontWeight="SemiBold"/>
-      <ComboBox Name="ColumnUnit" Margin="0,4,0,10"/>
+      <ComboBox Name="ColumnUnit" AutomationProperties.Name="Единица измерения Revit" Margin="0,4,0,10"/>
     </StackPanel>
-    <TextBlock Text="Столбец добавится пустым в конец черновика." TextWrapping="Wrap" Foreground="#64748B" Margin="0,0,0,8"/>
-    <TextBlock Name="ErrorText" TextWrapping="Wrap" Foreground="#B91C1C" Margin="0,0,0,8"/>
+    <TextBlock Text="Столбец добавится пустым в конец черновика." TextWrapping="Wrap" Foreground="{DynamicResource IN_TOOL.Brush.Muted}" Margin="0,0,0,8"/>
+    <TextBlock Name="ErrorText" TextWrapping="Wrap" Foreground="{DynamicResource IN_TOOL.Brush.Danger}" Margin="0,0,0,8"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
       <Button Name="ConfirmButton" Click="accept" IsDefault="True" Content="Добавить"/>
       <Button IsCancel="True" Content="Отмена" Margin="0"/>

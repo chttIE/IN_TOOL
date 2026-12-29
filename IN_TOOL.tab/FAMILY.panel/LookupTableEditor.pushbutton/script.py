@@ -24,6 +24,7 @@ from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
 
 import lookup_table as model
 import lookup_excel as excel
+from style import apply_wpf_theme
 
 
 def frozen_brush(r, g, b):
@@ -115,6 +116,7 @@ class SafeLoadOptions(DB.IFamilyLoadOptions):
 class Editor(forms.WPFWindow):
     def __init__(self, doc):
         forms.WPFWindow.__init__(self, 'editor.xaml')
+        apply_wpf_theme(self)
         area = SystemParameters.WorkArea
         self.MinWidth = min(self.MinWidth, area.Width); self.MinHeight = min(self.MinHeight, area.Height)
         self.Width = min(self.Width, area.Width); self.Height = min(self.Height, area.Height)
@@ -805,9 +807,9 @@ def ask_confirmation(owner, title, prompt, yes, no, cancel=None, danger=False):
 class ConfirmDialog(forms.WPFWindow):
     def __init__(self, owner, title, prompt, yes, no, cancel=None, danger=False):
         forms.WPFWindow.__init__(self, 'confirm.xaml')
+        apply_wpf_theme(self)
         self.Owner = owner
         theme = getattr(owner, 'editor', owner)
-        self.Resources.MergedDictionaries.Add(theme.Resources)
         self.YesButton.Style = theme.Resources['Primary']
         if danger:
             self.YesButton.Background = self.YesButton.BorderBrush = frozen_brush(185, 28, 28)
@@ -838,8 +840,8 @@ class ConfirmDialog(forms.WPFWindow):
 class ColumnDialog(forms.WPFWindow):
     def __init__(self, editor):
         forms.WPFWindow.__init__(self, 'column.xaml')
+        apply_wpf_theme(self)
         self.Owner = editor
-        self.Resources.MergedDictionaries.Add(editor.Resources)
         self.ConfirmButton.Style = editor.Resources['Primary']
         self.editor = editor; self.header = None
         self.catalog = model.column_type_catalog(DB)
@@ -874,6 +876,7 @@ class ColumnDialog(forms.WPFWindow):
 class ReplaceDialog(forms.WPFWindow):
     def __init__(self, editor):
         forms.WPFWindow.__init__(self, 'replace.xaml')
+        apply_wpf_theme(self)
         self.editor = editor
         self.Owner = editor
         self._ready = False

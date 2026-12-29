@@ -22,6 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, 'IN_TOOL.tab', 'FAMILY.panel', 'LookupTableEditor.pushbutton')
 OUT = tempfile.mkdtemp(prefix='lookup_wpf_')
 sys.path.insert(0, TOOL)
+sys.path.insert(0, os.path.join(ROOT, "lib"))
 import lookup_table as model
 import lookup_excel as excel
 class Obj(object): pass
@@ -288,6 +289,32 @@ scroll=next(n for n in walk(editor.Grid) if isinstance(n,ScrollViewer)); scroll.
 editor.select_header(editor.Grid.Columns[3],getattr(ModifierKeys,'None')); render(); screenshot('lookup_selected_column.png')
 print('PASS: compact layout 900/1203px, dropdown opens, chosen text centered, screenshot')
 
+
+def assert_shared_combo(window, box, select_index=None, capture=None):
+    window.UpdateLayout(); box.ApplyTemplate()
+    frame=box.Template.FindName('Frame',box)
+    popup=box.Template.FindName('PART_Popup',box)
+    assert frame is not None and popup is not None
+    assert str(frame.Background.Color)=='#FFFFFFFF' and frame.CornerRadius.TopLeft==5
+    assert box.VerticalContentAlignment.ToString()=='Center'
+    assert window.FindResource('IN_TOOL.Brush.Accent') is not None
+    box.IsDropDownOpen=True; window.UpdateLayout()
+    box.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, Action(lambda: None))
+    assert popup.IsOpen and str(frame.BorderBrush.Color)=='#FF2563EB'
+    assert str(popup.Child.Background.Color)=='#FFFFFFFF'
+    if select_index is not None:
+        box.SelectedIndex=select_index
+        window.UpdateLayout(); box.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, Action(lambda: None))
+        assert box.SelectedIndex==select_index
+        item=box.ItemContainerGenerator.ContainerFromIndex(select_index)
+        assert item is not None
+        item.ApplyTemplate()
+        item_frame=item.Template.FindName('ItemFrame',item)
+        assert item_frame is not None and str(item_frame.Background.Color)=='#FFDBEAFE'
+    box.IsDropDownOpen=False; window.UpdateLayout()
+    assert not popup.IsOpen
+    if capture: screenshot(capture,window)
+
 # Actual modal add and guarded deletion. Existing mock transaction verifies the exact imported schema.
 original_dialog=ns['ColumnDialog']
 class AutoColumnDialog(original_dialog):
@@ -296,6 +323,7 @@ class AutoColumnDialog(original_dialog):
         self.WindowStartupLocation=WindowStartupLocation.Manual; self.Left=-10000; self.Top=-10000; self.ShowActivated=False
         def confirm():
             assert self.ColumnType.SelectedIndex==0 and self.UnitPanel.Visibility==Visibility.Collapsed
+            assert_shared_combo(self,self.ColumnType,0,'lookup_column_type_styled.png')
             self.ColumnName.Text=self.editor.headers[2].split('##')[0]; self.accept(None,None); assert self.ErrorText.Text
             self.ColumnName.Text=u'Новое поле'; self.accept(None,None)
         self.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(confirm))
@@ -312,7 +340,8 @@ class AutoNumericDialog(original_dialog):
             self.ColumnType.SelectedIndex=next(i for i,(_,kind,_) in enumerate(self.catalog) if kind=='MASS')
             assert self.UnitPanel.Visibility==Visibility.Visible and self.ColumnUnit.SelectedIndex==-1
             self.ColumnName.Text=u'Вес'; self.accept(None,None); assert self.ErrorText.Text
-            self.ColumnUnit.SelectedIndex=0; self.accept(None,None)
+            assert_shared_combo(self,self.ColumnType,self.ColumnType.SelectedIndex)
+            assert_shared_combo(self,self.ColumnUnit,0,'lookup_column_unit_styled.png'); self.accept(None,None)
         self.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(confirm))
 ns['ColumnDialog']=AutoNumericDialog
 editor.add_column(None,None); render(); assert editor.headers[-1]==u'Вес##MASS##KILOGRAMS'
@@ -346,6 +375,9 @@ class AutoNestedConfirm(original_confirm):
         self.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(choose_nested))
 ns['ConfirmDialog']=AutoNestedConfirm
 def nested_call():
+    assert replace_dialog.Scope.Items.Count>=2
+    assert_shared_combo(replace_dialog,replace_dialog.Scope,1,'lookup_scope_styled.png')
+    replace_dialog.Scope.SelectedIndex=0
     answer=original_ask(replace_dialog,u'Заменить всё',u'Заменить все совпадения в черновике?',u'Заменить всё',u'Отмена'); assert answer==Result.No
     replace_dialog.Close()
 replace_dialog.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(nested_call)); replace_dialog.ShowDialog(); ns['ConfirmDialog']=original_confirm
