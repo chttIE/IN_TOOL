@@ -69,20 +69,36 @@ def save_report(report):
         return None
 
 
+def _show_native_balloon(message, details):
+    """Use the same Revit InfoCenter API if pyRevit's wrapper fails."""
+    import clr
+    clr.AddReference('AdWindows')
+    from Autodesk.Internal.InfoCenter import ResultItem
+    from Autodesk.Windows import ComponentManager
+    item = ResultItem()
+    item.Category = u'IN_TOOL'
+    item.Title = message
+    item.TooltipText = details
+    item.Group = 'IN_TOOL'
+    item.IsNew = True
+    ComponentManager.InfoCenterPaletteManager.ShowBalloon(item)
+
+
 def notify_result(forms, message, details, warning=False):
-    """Native Revit InfoCenter; fallback for unavailable/older pyRevit APIs."""
+    """Show at the top of Revit; never use the Windows taskbar toast."""
     # Do not recreate the output panel just to report the result.
     try:
-        forms.show_balloon(u'IN_TOOL', message, tooltip=details, group='IN_TOOL')
+        forms.show_balloon(u'IN_TOOL', message, tooltip=details, group='IN_TOOL',
+                           is_new=True)
         return 'balloon'
     except Exception:
         pass
-    if not warning:
-        try:
-            forms.toast(message, title='IN_TOOL')
-            return 'toast'
-        except Exception:
-            pass
+    try:
+        _show_native_balloon(message, details)
+        return 'native_balloon'
+    except Exception:
+        pass
+    # If InfoCenter is unavailable, preserve the result in a Revit dialog.
     forms.alert(message + u'\n\n' + details, title='IN_TOOL', warn_icon=warning)
     return 'alert'
 

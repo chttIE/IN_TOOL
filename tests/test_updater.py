@@ -229,24 +229,45 @@ class RegressionTests(unittest.TestCase):
                 self.assertIs(sys.stdout,output_buffer)
                 self.assertIs(sys.stderr,error_buffer)
             self.assertEqual(len(notifications),1)
+            self.assertTrue(notifications[0][2]['is_new'])
             self.assertIn('Reload вручную' if failure else 'pyRevit перезагружен',notifications[0][1])
             self.assertEqual(output_buffer.getvalue(),'')
             self.assertEqual(error_buffer.getvalue(),'')
 
     def test_balloon_fallback_and_diagnostic_report(self):
-        calls=[]
-        def unavailable(*a,**kw): raise AttributeError('unavailable')
-        forms=SimpleNamespace(show_balloon=unavailable,toast=lambda message,**kw:calls.append(('toast',message)),
-                              alert=lambda message,**kw:calls.append(('alert',message)))
-        self.assertEqual(updater.notify_result(forms,'OK','details'),'toast')
-        self.assertEqual(updater.notify_result(forms,'ERROR','details',True),'alert')
-        self.assertEqual(calls,[('toast','OK'),('alert','ERROR\n\ndetails')])
+        forms=SimpleNamespace(show_balloon=mock.Mock(side_effect=AttributeError('unavailable')),
+                              toast=mock.Mock(), alert=mock.Mock())
+        with mock.patch.object(updater, '_show_native_balloon', create=True) as native:
+            self.assertEqual(updater.notify_result(forms,'OK','details'),'native_balloon')
+            native.assert_called_once_with('OK','details')
+            self.assertTrue(forms.show_balloon.call_args.kwargs['is_new'])
+            forms.alert.assert_not_called()
+            native.side_effect=RuntimeError('InfoCenter unavailable')
+            self.assertEqual(updater.notify_result(forms,'ERROR','details',True),'alert')
+            self.assertEqual(updater.notify_result(forms,'OK','details'),'alert')
+            self.assertEqual(forms.alert.call_count,2)
+            forms.toast.assert_not_called()
         report=updater.format_report({'status':'error','error':'failed https://user:secret@example.com'},['fetch failed'])
         self.assertNotIn('secret',report)
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ,{'LOCALAPPDATA':folder}):
             path=pathlib.Path(updater.save_report(report))
             self.assertEqual(path.parent.parent.name,'IN_TOOL')
             self.assertEqual(path.read_text(encoding='utf-8'),report)
+
+    def test_native_balloon_uses_infocenter_not_windows_toast(self):
+        item=SimpleNamespace()
+        show=mock.Mock()
+        clr=SimpleNamespace(AddReference=mock.Mock())
+        modules={'clr':clr,
+                 'Autodesk.Internal.InfoCenter':SimpleNamespace(ResultItem=lambda:item),
+                 'Autodesk.Windows':SimpleNamespace(ComponentManager=SimpleNamespace(
+                     InfoCenterPaletteManager=SimpleNamespace(ShowBalloon=show)))}
+        with mock.patch.dict(sys.modules,modules):
+            updater._show_native_balloon('OK','details')
+        clr.AddReference.assert_called_once_with('AdWindows')
+        show.assert_called_once_with(item)
+        self.assertEqual((item.Category,item.Title,item.TooltipText,item.Group,item.IsNew),
+                         ('IN_TOOL','OK','details','IN_TOOL',True))
 
     def test_error_notification_does_not_reload(self):
         calls=[]
