@@ -33,6 +33,26 @@ def alphabet_runs(value):
             for kind, group in groupby(tagged(), lambda part: part[0])]
 
 
+def column_width_samples(rows, count):
+    """Scan strings once; WPF only measures two likely widest values per column."""
+    longest = [''] * count
+    widest = [''] * count
+    scores = [0] * count
+    wide_chars = re.compile(r'[MW@%&ШЩЖЮФЫшщжюфы⺀-鿿가-퟿]')
+    narrow_chars = re.compile(r'[ilI1|.,:; !]')
+    for row in rows:
+        for i, value in enumerate(row):
+            size = len(value)
+            if size > len(longest[i]): longest[i] = value
+            if value == widest[i] or min(size,256)*17 < scores[i]: continue
+            sample = value[:256]
+            score = 10*len(sample) + 7*len(wide_chars.findall(sample)) - 4*len(narrow_chars.findall(sample))
+            if score > scores[i]:
+                scores[i] = score; widest[i] = value
+    return [[value for j, value in enumerate((a,b)) if value and (j == 0 or value != a)]
+            for a,b in zip(longest,widest)]
+
+
 def table_name(name):
     name = (name or '').strip()
     if (not name or name in ('.', '..') or name.endswith('.') or
@@ -168,7 +188,8 @@ def parse_csv(data, expected_headers=None, native_table=None, repaired=None, nat
     if headers is None:
         raise ValueError('CSV не содержит заголовков')
     if native_table is not None and (len(rows) != native_table.NumberOfRows or len(headers) != native_table.NumberOfColumns):
-        raise CsvWidthError('Экспорт CSV и исходная таблица Revit имеют разные размеры; восстановление отменено.')
+        raise CsvWidthError('Разные размеры CSV и Revit: строк {} / {}, столбцов {} / {}; восстановление отменено.'.format(
+            len(rows), native_table.NumberOfRows, len(headers), native_table.NumberOfColumns))
     return headers, rows, delimiter, encoding
 
 
@@ -219,17 +240,16 @@ def _native_schema(table, db):
                 valid = utils.IsValidUnit(spec, unit) if modern else utils.IsValidDisplayUnit(spec, unit)
                 if not valid: raise ValueError('Несовместимые единицы Revit.')
                 if modern:
-                    kind = utils.GetTypeCatalogStringForSpec(spec)
+                    kind = 'NUMBER' if number else utils.GetTypeCatalogStringForSpec(spec)
                     unit_name = utils.GetTypeCatalogStringForUnit(unit)
                 else:
-                    kind = utils.GetTypeCatalogString(spec)
+                    kind = 'NUMBER' if number else utils.GetTypeCatalogString(spec)
                     unit_name = utils.GetTypeCatalogString(unit)
                 if not kind or not unit_name or not text_type(kind).strip() or not text_type(unit_name).strip():
                     raise ValueError('Пустой токен каталога Revit.')
                 kind, unit_name = text_type(kind), text_type(unit_name)
                 if kind.strip().upper() == 'OTHER':
                     raise ValueError('Недопустимый числовой токен OTHER.')
-                if number: kind, unit_name = 'NUMBER', 'GENERAL'
             result.append(name + '##' + kind + '##' + unit_name)
         except Exception as failure:
             raise ValueError('Метаданные Revit в столбце {} ({}): spec={!s}, unit={!s}, catalog={!r}##{!r}: {}'.format(
@@ -261,9 +281,11 @@ def read_revit_csv(data, manager, name, progress=None, db=None):
                 if len(parts) != 3:
                     raise ValueError('Некорректные метаданные заголовка в столбце {}.'.format(col+1))
                 for index in (1, 2):
-                    if parts[index] and parts[index].upper() != native_parts[index].upper():
-                        raise ValueError('Метаданные CSV и Revit различаются в столбце {}.'.format(col+1))
-                corrected = native_parts[0] + '##' + (parts[1] or native_parts[1]) + '##' + (parts[2] or native_parts[2])
+                    token = parts[index].strip()
+                    if token and token.upper() != native_parts[index].strip().upper():
+                        raise ValueError('Метаданные CSV и Revit различаются: столбец {}, {}: CSV «{}», Revit «{}».'.format(
+                            col+1, 'тип' if index == 1 else 'единица', token[:120], native_parts[index][:120]))
+                corrected = native_parts[0] + '##' + (parts[1].strip() or native_parts[1]) + '##' + (parts[2].strip() or native_parts[2])
             else:
                 if len(parts) != 3:
                     raise ValueError('Некорректные метаданные заголовка в столбце {}.'.format(col+1))
@@ -313,18 +335,32 @@ def safe_revit_separator(headers, rows, preferred):
 def verify_recovered_export(manager, name, path, headers, rows, db=None):
     if not manager.ExportSizeTable(name, path):
         raise ValueError('Revit не подтвердил контрольный экспорт; изменения отменены.')
-    with open(path, 'rb') as stream:
-        actual_headers, actual_rows, _, _, _ = read_revit_csv(stream.read(), manager, name, db=db)
-    same_schema = len(headers) == len(actual_headers) and headers[0] == actual_headers[0]
-    if same_schema:
-        for expected, actual in zip(headers[1:], actual_headers[1:]):
-            left, right = expected.split('##'), actual.split('##')
-            if (len(left) != 3 or len(right) != 3 or left[0] != right[0] or
-                    left[1].upper() != right[1].upper() or left[2].upper() != right[2].upper()):
-                same_schema = False
-                break
-    if not same_schema or len(rows) != len(actual_rows):
-        raise ValueError('После импорта изменилась структура таблицы; изменения отменены.')
+    try:
+        with open(path, 'rb') as stream:
+            actual_headers, actual_rows, _, _, _ = read_revit_csv(stream.read(), manager, name, db=db)
+    except (ValueError, csv.Error) as failure:
+        raise ValueError('Контрольный экспорт Revit: {}; изменения отменены.'.format(text_type(failure)))
+
+    def fail(reason):
+        raise ValueError('После импорта изменилась структура таблицы: {}; изменения отменены.'.format(reason))
+
+    if len(headers) != len(actual_headers):
+        fail('столбцов ожидалось {}, получено {}'.format(len(headers), len(actual_headers)))
+    if len(rows) != len(actual_rows):
+        fail('строк ожидалось {}, получено {}'.format(len(rows), len(actual_rows)))
+    # Revit skips the first, descriptive column in size_lookup. With a native schema
+    # check, only the CSV label of that position is not structural; its cells still are checked.
+    if db is None and headers[0] != actual_headers[0]:
+        fail('изменился заголовок первого столбца описания')
+    for i, (expected, actual) in enumerate(zip(headers[1:], actual_headers[1:]), 2):
+        left, right = expected.split('##'), actual.split('##')
+        if len(left) != 3 or len(right) != 3:
+            fail('неполные метаданные столбца {}'.format(i))
+        if left[0] != right[0]:
+            fail('имя столбца {}: ожидалось «{}», получено «{}»'.format(i, left[0][:120], right[0][:120]))
+        for index, field in ((1,'тип'), (2,'единица')):
+            if left[index].strip().upper() != right[index].strip().upper():
+                fail('{} столбца {}: ожидалось «{}», получено «{}»'.format(field, i, left[index][:120], right[index][:120]))
     for i, (expected, actual) in enumerate(zip(rows, actual_rows)):
         for j, (a, b) in enumerate(zip(expected, actual)):
             if not _equal_cell(headers[j], a, b):

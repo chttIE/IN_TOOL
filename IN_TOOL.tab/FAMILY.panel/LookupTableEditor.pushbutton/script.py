@@ -11,9 +11,10 @@ clr.AddReference('System.Data')
 clr.AddReference('System.Windows.Forms')
 from System import String, Array, Object, Action
 from System.Data import DataTable, DataRowState
-from System.Windows import MessageBox, MessageBoxButton, MessageBoxResult, Visibility, SystemParameters, DependencyProperty, RoutedEventHandler
+from System.Windows import MessageBox, MessageBoxButton, MessageBoxResult, Visibility, SystemParameters, DependencyProperty, RoutedEventHandler, VerticalAlignment, FlowDirection, FontWeights, FontStyles, FontStretches, SystemColors
 from System.Windows.Input import Keyboard, Key, ModifierKeys
-from System.Windows.Media import Brushes, SolidColorBrush, Color
+from System.Windows.Media import Brushes, SolidColorBrush, Color, FormattedText, Typeface
+from System.Globalization import CultureInfo
 from System.Windows.Controls import DataGridTextColumn, DataGridEditingUnit, DataGridLength, DataGridCellInfo, TextBlock, TextBox
 from System.Windows.Controls.Primitives import ButtonBase, DataGridColumnHeader
 from System.Windows.Data import Binding, BindingOperations, BindingMode, MultiBinding, IMultiValueConverter
@@ -33,7 +34,9 @@ def frozen_brush(r, g, b):
 CELL_TEXT = frozen_brush(24, 35, 51)
 CELL_SELECTED = frozen_brush(219, 234, 254)
 CELL_BORDER = frozen_brush(37, 99, 235)
-ALPHABET_BRUSHES = {'cyrillic': frozen_brush(22, 101, 52), 'latin': frozen_brush(185, 28, 28)}
+# Contrast exceeds 4.5:1 for both black and white selection glyphs in different WPF hosts.
+EDIT_SELECTION = frozen_brush(57, 113, 220)
+ALPHABET_BRUSHES = {'cyrillic': frozen_brush(0, 122, 47), 'latin': frozen_brush(208, 0, 0)}
 
 
 class AlphabetDisplayValues(IMultiValueConverter):
@@ -120,6 +123,7 @@ class Editor(forms.WPFWindow):
         self.owns_family = False; self._family_id = None; self._updating = False; self._finishing_cell = False
         self.name = None; self.headers = []; self.baseline_headers = []; self.baseline = []; self.data = None
         self._selected_headers = set(); self._header_anchor = None; self._selecting_header = False
+        self._width_table = None; self._auto_widths = {}
         self.delimiter = ','; self.encoding = 'utf-8'; self.recovered = False; self._family_choices = []
         self.FamilySubtitle.Text = self.doc.OwnerFamily.Name if self.doc else 'Выберите семейство из проекта'
         self.FamilyBar.Visibility = Visibility.Visible if self.project else Visibility.Collapsed
@@ -148,6 +152,7 @@ class Editor(forms.WPFWindow):
 
     def notify(self, message, error=False):
         self.Notice.Text = unicode(message)
+        self.Notice.Visibility = Visibility.Visible if message else Visibility.Collapsed
         self.Notice.Foreground = SolidColorBrush(Color.FromRgb(185, 28, 28) if error else Color.FromRgb(8, 127, 91))
 
     def error(self, error): self.notify(error, True)
@@ -173,7 +178,8 @@ class Editor(forms.WPFWindow):
             self.name = None; self.data = None; self.baseline = []; self.baseline_headers = []; self.headers = []
             self.Grid.ItemsSource = None; self.Grid.Columns.Clear()
             self.FamilySubtitle.Text = family.Name + ' · рабочая копия проекта'
-            self.refresh_tables(); self.update_status(); self.notify('Семейство открыто. Выберите таблицу.')
+            self._width_table = None; self._auto_widths = {}
+            self.notify(''); self.refresh_tables(); self.update_status()
         except Exception as error:
             if new_doc is not None and new_doc is not self.doc:
                 try: new_doc.Close(False)
@@ -186,8 +192,19 @@ class Editor(forms.WPFWindow):
         try:
             self.TablePicker.Items.Clear()
             for name in names: self.TablePicker.Items.Add(name)
-            if self.name in names: self.TablePicker.SelectedItem = self.name
+            chosen = self.name if self.name in names else names[0] if names else None
+            self.TablePicker.SelectedItem = chosen
         finally: self._updating = False
+        if chosen is not None and chosen != self.name:
+            if self.IsLoaded:
+                self.open_selected_table(None, None)
+            else:
+                self.Loaded += self.open_initial_table
+
+    def open_initial_table(self, sender, args):
+        self.Loaded -= self.open_initial_table
+        # Keep the loader on Revit's UI thread, but let the window paint its progress first.
+        self.Dispatcher.BeginInvoke(DispatcherPriority.Background, Action(lambda: self.open_selected_table(None, None) if self.IsVisible else None))
 
     def open_selected_table(self, sender, args):
         if self._updating: return
@@ -248,14 +265,17 @@ class Editor(forms.WPFWindow):
                             row.ItemArray = data
                 finally: self._updating = False
             deleted = len(self.baseline) - len(set(x for x in sources if x >= 0))
-            self.Status.Text = 'Таблица: {} · удалено исходных строк: {}'.format(self.name, deleted)
+            self.Status.Text = 'Удалено исходных строк: {}'.format(deleted) if deleted else ''
             self.TableState.Text = 'Строк: {} · Столбцов: {}{}'.format(len(rows), len(self.headers), ' · есть изменения' if changed else '')
         else:
-            self.Status.Text = 'Таблица не выбрана'; self.TableState.Text = 'Таблица не выбрана'
+            self.Status.Text = ''; self.TableState.Text = 'Таблица не выбрана'
+        self.Status.Visibility = Visibility.Visible if self.Status.Text else Visibility.Collapsed
+        self.EmptyState.Text = 'В семействе нет таблиц поиска' if self.doc is not None and not self.TablePicker.Items.Count else 'Выберите таблицу'
         self.EmptyState.Visibility = Visibility.Collapsed if loaded else Visibility.Visible
         self.Grid.Visibility = Visibility.Visible if loaded else Visibility.Collapsed
         self.TableActions.IsEnabled = loaded; self.ExportButton.IsEnabled = loaded
         self.ImportButton.IsEnabled = loaded; self.ApplyButton.IsEnabled = loaded; self.ReplaceButton.IsEnabled = loaded
+        self.SearchBox.IsEnabled = loaded; self.SearchButton.IsEnabled = loaded
         self.TablePicker.IsEnabled = self.doc is not None
         self.update_column_actions()
 
@@ -278,29 +298,64 @@ class Editor(forms.WPFWindow):
                 self._finishing_cell = False
         self.Dispatcher.BeginInvoke(DispatcherPriority.Background, Action(finish))
 
+    def column_widths(self, rows):
+        manual = {}
+        if self._width_table == self.name:
+            for column in self.Grid.Columns:
+                header = unicode(column.Header.ToolTip)
+                original = self._auto_widths.get(header)
+                if original is not None and column.Width.IsAbsolute and abs(column.Width.Value - original) > 0.5:
+                    manual[header] = column.Width.Value
+        body = Typeface(self.Grid.FontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal)
+        heading = Typeface(self.Grid.FontFamily, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal)
+        def measure(value, face):
+            return FormattedText(value[:256], CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
+                                 face, self.Grid.FontSize, CELL_TEXT).WidthIncludingTrailingWhitespace
+        widths = []; automatic = {}
+        for i, (header, samples) in enumerate(zip(self.headers, model.column_width_samples(rows, len(self.headers)))):
+            label = header.split('##', 1)[0] or 'Описание'
+            required = max([measure(label, heading) + 24] + [measure(value, body) + 16 for value in samples])
+            width = min(620, max(140 if i == 0 else 90, required + (24 if i == 0 else 0)))
+            automatic[header] = width
+            widths.append(manual.get(header, width))
+        self._width_table = self.name; self._auto_widths = automatic
+        return widths
+
     def set_rows(self, rows, sources, progress=None):
         from System import Boolean, Int32
         from System.Windows import Style, Setter, DataTrigger, Trigger, Thickness
         from System.Windows.Controls import DataGridCell
         baseline = self.baseline_for_schema()
+        widths = self.column_widths(rows)
         self._updating = True
         try:
             self.Grid.ItemsSource = None
             self._selected_headers.clear(); self._header_anchor = None
             self.data = DataTable(); self.Grid.Columns.Clear()
+            display = Style(TextBlock, DataGridTextColumn.DefaultElementStyle)
+            display.Setters.Add(Setter(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center))
             editing = Style(TextBox, DataGridTextColumn.DefaultEditingElementStyle)
             editing.Setters.Add(Setter(TextBox.BackgroundProperty, Brushes.White))
-            editing.Setters.Add(Setter(TextBox.ForegroundProperty, CELL_TEXT))
+            editing.Setters.Add(Setter(TextBox.ForegroundProperty, Brushes.Black))
+            editing.Setters.Add(Setter(TextBox.VerticalContentAlignmentProperty, VerticalAlignment.Center))
+            editing.Setters.Add(Setter(TextBox.MinHeightProperty, 0.0))
+            editing.Setters.Add(Setter(TextBox.PaddingProperty, Thickness(2,0,2,0)))
+            editing.Setters.Add(Setter(TextBox.SelectionBrushProperty, EDIT_SELECTION))
+            editing.Setters.Add(Setter(TextBox.SelectionOpacityProperty, 0.35))  # Legacy WPF paints an adorner over the glyphs.
+            if hasattr(TextBox, 'IsInactiveSelectionHighlightEnabledProperty'):
+                editing.Setters.Add(Setter(TextBox.IsInactiveSelectionHighlightEnabledProperty, True))
             if hasattr(TextBox, 'SelectionTextBrushProperty'):
-                editing.Setters.Add(Setter(TextBox.SelectionTextBrushProperty, CELL_TEXT))
-                editing.Setters.Add(Setter(TextBox.SelectionBrushProperty, CELL_SELECTED))
-                editing.Setters.Add(Setter(TextBox.SelectionOpacityProperty, 1.0))
-            else:
-                editing.Setters.Add(Setter(TextBox.SelectionBrushProperty, CELL_BORDER))
+                editing.Setters.Add(Setter(TextBox.SelectionTextBrushProperty, Brushes.Black))
+            # Older WPF hosts may paint selected glyphs with the system highlight foreground.
+            editing.Resources[SystemColors.HighlightBrushKey] = EDIT_SELECTION
+            editing.Resources[SystemColors.HighlightTextBrushKey] = Brushes.Black
+            if hasattr(SystemColors, 'InactiveSelectionHighlightBrushKey'):
+                editing.Resources[SystemColors.InactiveSelectionHighlightBrushKey] = EDIT_SELECTION
+                editing.Resources[SystemColors.InactiveSelectionHighlightTextBrushKey] = Brushes.Black
             for i, header in enumerate(self.headers):
                 key = 'C{}'.format(i); self.data.Columns.Add(key, String)
                 self.data.Columns.Add('Changed{}'.format(i), Boolean).DefaultValue = False
-                col = AlphabetTextColumn(self.AlphabetHighlight); label = TextBlock(); label.Text = header.split('##', 1)[0] or 'Описание'; label.ToolTip = header; col.Header = label; col.Binding = Binding('[' + key + ']'); col.Width = DataGridLength(180)
+                col = AlphabetTextColumn(self.AlphabetHighlight); label = TextBlock(); label.Text = header.split('##', 1)[0] or 'Описание'; label.ToolTip = header; col.Header = label; col.Binding = Binding('[' + key + ']'); col.Width = DataGridLength(widths[i])
                 style = Style(DataGridCell); style.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.Transparent))
                 style.Setters.Add(Setter(DataGridCell.ForegroundProperty, CELL_TEXT))
                 style.Setters.Add(Setter(DataGridCell.BorderBrushProperty, Brushes.Transparent))
@@ -311,7 +366,7 @@ class Editor(forms.WPFWindow):
                 selected.Setters.Add(Setter(DataGridCell.BorderBrushProperty, CELL_BORDER)); style.Triggers.Add(selected)
                 trigger = DataTrigger(); trigger.Binding = Binding('[Changed{}]'.format(i)); trigger.Value = True
                 trigger.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.LightYellow)); style.Triggers.Add(trigger)
-                col.CellStyle = style; col.EditingElementStyle = editing; self.Grid.Columns.Add(col)
+                col.CellStyle = style; col.ElementStyle = display; col.EditingElementStyle = editing; self.Grid.Columns.Add(col)
             self.data.Columns.Add('__source', Int32)
             sources = list(range(len(rows))) if self.headers == self.baseline_headers and rows == self.baseline else [-1 if x is None else x for x in sources]
             self.data.BeginLoadData()
@@ -346,7 +401,7 @@ class Editor(forms.WPFWindow):
             self.name = name; self.headers = list(headers); self.delimiter = delimiter; self.encoding = encoding; self.recovered = recovered
             self.baseline_headers = list(headers); self.baseline = [list(row) for row in rows]
             self.set_rows(rows, list(range(len(rows))), lambda m,d,t: show_work(self,m,d,t))
-            self.notify('Таблица открыта. Границы ячеек подтверждены Revit API.' if recovered else 'Таблица открыта.'); return True
+            self.notify(''); self.SearchHint.Text = ''; return True
         except Exception as error: self.error(error); return False
         finally:
             hide_work(self)
@@ -463,6 +518,7 @@ class Editor(forms.WPFWindow):
     def change_columns(self, headers, rows):
         # Preserve source row identity, the original baseline and the previous draft on failure.
         previous_headers, previous_data = self.headers, self.data
+        previous_width_table, previous_auto_widths = self._width_table, self._auto_widths
         previous_columns = list(self.Grid.Columns)
         sources = [int(row[len(self.headers)*2]) for row in self.active_rows()]
         try:
@@ -474,6 +530,7 @@ class Editor(forms.WPFWindow):
             try:
                 self.Grid.ItemsSource = None; self.Grid.Columns.Clear()
                 self.headers = previous_headers; self.data = previous_data
+                self._width_table = previous_width_table; self._auto_widths = previous_auto_widths
                 for column in previous_columns: self.Grid.Columns.Add(column)
                 self.Grid.ItemsSource = previous_data.DefaultView
             finally: self._updating = False

@@ -25,6 +25,14 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.alphabet_runs(''), [])
         self.assertEqual(model.alphabet_runs('е\u0308a\u0301 ²'), [('cyrillic','е\u0308'), ('latin','a\u0301'), (None,' ²')])
 
+    def test_column_width_samples_include_longest_and_wide_values(self):
+        samples = model.column_width_samples([['iiiiiiiiiiiiii', '12'], ['WWWWWWWWW', '123456789012345'], ['abc','0']], 2)
+        self.assertIn('iiiiiiiiiiiiii', samples[0])
+        self.assertIn('WWWWWWWWW', samples[0])
+        self.assertIn('123456789012345', samples[1])
+        self.assertEqual(model.column_width_samples([], 2), [[], []])
+        self.assertLessEqual(len(model.column_width_samples([['x']*2]*5000,2)[0]),2)
+
     def test_column_catalog_uses_revit_compatible_units_and_types(self):
         class Id:
             def __init__(self, value): self.TypeId = value
@@ -440,6 +448,63 @@ class ModelTests(unittest.TestCase):
                 model.verify_recovered_export(manager,'Table',filename,h,[['x','1','different']])
             with self.assertRaises(ValueError):
                 model.safe_revit_separator(h,[['x','1','a,b;c:d|e']],',')
+
+    def test_value_only_import_ignores_description_label_not_values_or_schema(self):
+        import tempfile
+        class Id:
+            def __init__(self, value): self.TypeId = value
+            def __eq__(self, other): return self.TypeId == other.TypeId
+        number, empty, text = Id('number'), Id(''), Id('text')
+        class Spec:
+            Number = number
+            class String: Text = text
+        class Utils:
+            @staticmethod
+            def IsValidUnit(spec, unit): return (spec.TypeId, unit.TypeId) in [('length','MILLIMETERS'),('length','INCHES'),('number','PERCENTAGE')]
+            @staticmethod
+            def GetTypeCatalogStringForSpec(spec): return spec.TypeId.upper()
+            @staticmethod
+            def GetTypeCatalogStringForUnit(unit): return unit.TypeId
+        class DB: SpecTypeId, UnitUtils = Spec, Utils
+        headers = ['Описание', 'DN##LENGTH##MILLIMETERS', 'Код##OTHER##', 'ADSK_Наименование##OTHER##',
+                   'ADSK_Наименование краткое##OTHER##', 'Размер##NUMBER##GENERAL', 'Процент##NUMBER##GENERAL', 'Примечание##OTHER##']
+        source = [['ключ-'+str(i), '20.000000', '00'+str(i), 'Исходное', 'Краткое', '1', '0.5', 'Текст'] for i in range(20)]
+        desired = [r[:] for r in source]
+        desired[4][3] = 'Новое полное имя'; desired[4][4] = 'Новое краткое'
+        class Header:
+            def __init__(self, value): self.Name, self.kind, self.unit = value.split('##')
+            def GetSpecTypeId(self): return text if self.kind.upper()=='OTHER' else number if self.kind.upper()=='NUMBER' else Id(self.kind.lower())
+            def GetUnitTypeId(self): return empty if self.unit in ('','GENERAL') else Id(self.unit.upper())
+            def Dispose(self): pass
+        class Table:
+            def __init__(self, columns, rows): self.columns, self.rows = columns, rows; self.NumberOfColumns, self.NumberOfRows = len(columns), len(rows)
+            def GetColumnHeader(self, col): return Header(self.columns[col])
+            def AsValueString(self,row,col): return self.rows[row][col]
+            def Dispose(self): pass
+        class Manager:
+            def __init__(self, columns, values): self.columns, self.values = columns, values
+            def GetSizeTable(self, name): return Table(self.columns, self.values)
+            def ExportSizeTable(self, name, path): pathlib.Path(path).write_bytes(model.encode_csv(self.columns,self.values)); return True
+        normalized = [''] + headers[1:]
+        canonical_rows = [r[:] for r in desired]
+        canonical_rows[4][1] = '20'; canonical_rows[4][5] = '1.000000'; canonical_rows[4][6] = '0.5000'
+        with tempfile.TemporaryDirectory() as folder:
+            filename = str(pathlib.Path(folder) / 'verify.csv')
+            model.verify_recovered_export(Manager(normalized,canonical_rows), 'T', filename, headers, desired, db=DB)
+            percent=list(headers); percent[6]='Процент##NUMBER##PERCENTAGE'
+            model.verify_recovered_export(Manager(['']+percent[1:],canonical_rows), 'T', filename, percent, desired, db=DB)
+            def check(columns, values, pattern):
+                with self.assertRaisesRegex(ValueError,pattern): model.verify_recovered_export(Manager(columns,values), 'T', filename, headers, desired, db=DB)
+            check(normalized,canonical_rows[:-1],r'строк.*20.*19')
+            check(normalized[:-1],[r[:-1] for r in canonical_rows],r'столбцов.*8.*7')
+            wrong=list(normalized); wrong[3]='Другое##OTHER##'; check(wrong,canonical_rows,r'имя столбца 4')
+            wrong=list(normalized); wrong[1]='DN##LENGTH##INCHES'; check(wrong,canonical_rows,r'единица столбца 2')
+            wrong=list(normalized); wrong[3]='ADSK_Наименование##NUMBER##GENERAL'; wrong_numeric=[r[:] for r in canonical_rows]
+            for r in wrong_numeric: r[3]='1'
+            check(wrong,wrong_numeric,r'тип столбца 4')
+            for j in (0,3,4):
+                wrong_rows=[r[:] for r in canonical_rows]; wrong_rows[4][j]='ошибка'
+                check(normalized,wrong_rows,r'строке 6, столбце '+str(j+1))
 
     def test_verification_schema_casing_and_corruption(self):
         import tempfile

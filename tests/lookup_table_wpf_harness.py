@@ -11,7 +11,7 @@ import wpf
 # Run: ipy.exe -X:Frames tests/lookup_table_wpf_harness.py
 from System import Action
 from System.Windows import Window, Visibility, Rect, Point, RoutedEventArgs, DependencyProperty, WindowStartupLocation
-from System.Windows.Controls import TextBlock, TextBox, DataGridCell, ContentPresenter
+from System.Windows.Controls import TextBlock, TextBox, DataGridCell, ContentPresenter, DataGridLength, ScrollViewer
 from System.Windows.Controls.Primitives import ButtonBase, DataGridColumnHeader
 from System.Windows.Input import ModifierKeys
 from System.Windows.Threading import DispatcherPriority
@@ -78,7 +78,7 @@ class Manager(object):
         self.native_headers=copy.deepcopy(headers); self.native_rows=copy.deepcopy(rows)
         self.csv_headers=copy.deepcopy(exported_headers); self.csv_rows=copy.deepcopy(exported_rows)
         self.failure=None; self.corrupt=None; self.tables=[]; self.export_calls=0; self.import_calls=0; self.existing=True
-    def GetAllSizeTableNames(self): return [name]
+    def GetAllSizeTableNames(self): return [u'Я_Вторая', name]
     def HasSizeTable(self,value): return self.existing and value==name
     def GetSizeTable(self,value):
         table=Table(self); self.tables.append(table); return table
@@ -96,6 +96,13 @@ class Manager(object):
         if self.corrupt=='name': self.native_headers[2]='CORRUPTED_NAME##OTHER##'
         if self.corrupt=='unit': self.native_headers[5]=self.native_headers[5].replace('MILLIMETERS','INCHES')
         if self.corrupt=='casing': self.csv_headers=[h if i==0 else '##'.join([h.split('##')[0]]+[p.lower() for p in h.split('##')[1:]]) for i,h in enumerate(self.csv_headers)]
+        if self.corrupt=='description_label': self.csv_headers[0]=''; self.native_headers[0]=''
+        if self.corrupt=='description_value': self.native_rows[0][0]='CORRUPTED_DESCRIPTION'
+        if self.corrupt=='type': self.native_headers[2]=self.native_headers[2].split('##')[0]+'##NUMBER##GENERAL'
+        if self.corrupt=='rows': self.native_rows.pop(); self.csv_rows.pop()
+        if self.corrupt=='columns':
+            self.native_headers.pop(); self.csv_headers.pop()
+            self.native_rows=[r[:-1] for r in self.native_rows]; self.csv_rows=[r[:-1] for r in self.csv_rows]
         return True
 manager=Manager()
 class Status(object): Started,Committed,RolledBack=range(3)
@@ -180,12 +187,20 @@ def screenshot(filename):
     finally: stream.Close()
 
 
-assert editor.load_table(name),editor.Notice.Text
-editor.TablePicker.SelectedItem=name
+assert editor.TablePicker.SelectedItem==name and manager.export_calls==0
 editor.Left=-10000; editor.Top=-10000; editor.Width=1203; editor.Height=763; editor.ShowActivated=False; editor.Show(); render()
+assert editor.name==name and editor.TablePicker.SelectedItem==name and manager.export_calls==1,editor.Notice.Text
+assert editor.Notice.Visibility==Visibility.Collapsed and editor.Status.Visibility==Visibility.Collapsed
 assert editor.AlphabetHighlight.IsChecked==False
 before=editor.raw_rows(); assert before==expected and not editor.dirty()
-block=content(0,2); assert block.Text==before[0][2]
+assert editor.Grid.RowHeight==24
+initial_width=editor.Grid.Columns[2].Width.Value
+assert initial_width>editor.Grid.Columns[5].Width.Value and editor.Grid.Columns[0].Width.Value>=140
+editor.Grid.Columns[2].Width=DataGridLength(222)
+editor.set_rows(before,list(range(len(before)))); render(); assert editor.Grid.Columns[2].Width.Value==222
+editor.Grid.Columns[2].Width=DataGridLength(initial_width)
+block=content(0,2); assert block.Text==before[0][2] and block.VerticalAlignment.ToString()=='Center'
+print('PASS: opens first sorted table, auto widths from headers and rows, manual width retained, compact centered display, quiet status')
 editor.focus_cell(0,2); render()
 block=content(0,2); cell=cell_container(block)
 assert str(cell.Background.Color)==str(ns['CELL_SELECTED'].Color) and str(block.Foreground.Color)==str(ns['CELL_TEXT'].Color)
@@ -195,14 +210,20 @@ assert editor.raw_rows()==before and not editor.dirty()
 editor.AlphabetHighlight.IsChecked=False; render(); block=content(0,2); assert block.Text==before[0][2] and block.Inlines.Count==1
 editor.AlphabetHighlight.IsChecked=True
 assert editor.Grid.BeginEdit(); render(); box=content(0,2)
-assert isinstance(box,TextBox) and str(box.Foreground.Color)==str(ns['CELL_TEXT'].Color)
+assert isinstance(box,TextBox) and str(box.Foreground.Color)=='#FF000000'
 assert str(box.Background.Color)=='#FFFFFFFF'
-if hasattr(box,'SelectionTextBrush'): assert str(box.SelectionTextBrush.Color)==str(ns['CELL_TEXT'].Color)
+assert box.VerticalContentAlignment.ToString()=='Center'
+assert str(box.SelectionBrush.Color)==str(ns['EDIT_SELECTION'].Color) and box.SelectionOpacity==0.35
+if hasattr(box,'SelectionTextBrush'): assert str(box.SelectionTextBrush.Color)=='#FF000000'
 box.Text=u'Рaз-12, Ёёéß ΩØ'; editor.commit_grid(); render(); assert editor.raw_rows()[0][2]==box.Text
 assert_colored(content(0,2),u'Рaз-12, Ёёéß ΩØ')
 editor.SearchBox.Text=u'Рaз'; editor.find_next(None,None); assert editor.current_position()==(0,2)
 hits=model.find_replace_hits(editor.raw_rows(),u'Рaз',u'Тeст'); assert editor.replace_cells(hits)==1
 render(); assert_colored(content(0,2),u'Тeст-12, Ёёéß ΩØ')
+editor.focus_cell(0,5); render(); assert editor.Grid.BeginEdit(); render(); box=content(0,5)
+if hasattr(box,'IsInactiveSelectionHighlightEnabled'): box.IsInactiveSelectionHighlightEnabled=True
+box.SelectAll(); render(); assert box.SelectionLength==len(box.Text)
+screenshot('lookup_text_selection.png'); editor.commit_grid(); render()
 print('PASS: color toggle, mixed alphabets, native editing, copy, search/replace, unchanged source data; selection contrast')
 
 # Real routed header click; Ctrl and Shift branches are driven with their WPF modifier flags.
@@ -222,7 +243,7 @@ editor.AlphabetHighlight.IsChecked=True; render(); assert editor.Grid.SelectedCe
 print('PASS: actual header routed click, Ctrl/Shift ranges, row deletion protected, toggle retains selection')
 
 # Compact layout and themed ComboBox, including a real drop-down and a selected item.
-editor.SearchHint.Text='Найдено: 12500'
+editor.notify(''); editor.SearchHint.Text='Найдено: 12500'
 for width in (1203,900):
     editor.Width=width; render()
     for control in (editor.TablePicker,editor.TableState,editor.FamilySubtitle,editor.AlphabetHighlight,editor.AddColumnButton,editor.DeleteColumnButton,editor.SearchBox,editor.ReplaceButton):
@@ -234,10 +255,16 @@ for width in (1203,900):
     shown=[c for c in walk(frame) if isinstance(c,ContentPresenter)]
     assert shown and shown[0].VerticalAlignment.ToString()=='Center'
     assert editor.TableState.VerticalAlignment.ToString()=='Center'
+    picker_y=editor.TablePicker.TranslatePoint(Point(0,0),editor).Y
+    search_y=editor.SearchBox.TranslatePoint(Point(0,0),editor).Y
+    assert abs(picker_y-search_y)<3 and editor.TablePicker.ActualWidth<=260
+    if width==900:
+        editor.SearchHint.Text='Найдено: 1'; render(); screenshot('lookup_narrow.png')
 editor.TablePicker.IsDropDownOpen=True; render()
 assert editor.TablePicker.Template.FindName('PART_Popup',editor.TablePicker).IsOpen
 editor.TablePicker.IsDropDownOpen=False; render()
-editor.Width=1203; editor.focus_cell(0,2); editor.notify('Подсветка кириллицы включена.'); editor.SearchHint.Text='Найдено: 1'; render(); screenshot('lookup_compact_alphabet.png')
+editor.Width=1203; editor.focus_cell(0,2); editor.notify(''); editor.SearchHint.Text='Найдено: 1'; render()
+scroll=next(n for n in walk(editor.Grid) if isinstance(n,ScrollViewer)); scroll.ScrollToHorizontalOffset(0); render(); screenshot('lookup_compact_alphabet.png')
 editor.select_header(editor.Grid.Columns[3],getattr(ModifierKeys,'None')); render(); screenshot('lookup_selected_column.png')
 print('PASS: compact layout 900/1203px, dropdown opens, chosen text centered, screenshot')
 
@@ -291,11 +318,35 @@ assert transactions[-1].status==Status.Committed and not editor.dirty()
 assert editor.baseline_headers==editor.headers and manager.native_headers==editor.headers and manager.native_rows==editor.raw_rows()
 print('PASS: text/mass modal, duplicate rejection, key protected, deletion cancel/confirm, structural apply and exact rollback')
 
+# Value-only edit: Revit may canonicalize the first CSV description label but not its data.
+value_headers=[u'Описание']+headers[1:8]
+value_rows=[list(rows[i%len(rows)][:8]) for i in range(20)]
+for i,r in enumerate(value_rows): r[0]=u'Описание строки {}'.format(i)
+for mode, reason in [('description_label',''),('description_value','строке 2, столбце 1'),('name','имя столбца 3'),('type','столбец 3, тип'),('unit','столбец 6, единица'),('rows','строк ожидалось 20, получено 19'),('columns','столбцов ожидалось 8, получено 7'),('value','строке 2, столбце 3')]:
+    manager.reset(); manager.native_headers=copy.deepcopy(value_headers); manager.csv_headers=copy.deepcopy(value_headers)
+    manager.native_rows=copy.deepcopy(value_rows); manager.csv_rows=copy.deepcopy(value_rows)
+    assert editor.load_table(name),editor.Notice.Text
+    assert editor.headers==value_headers and editor.raw_rows()==value_rows
+    editor.data.Rows[4]['C2']=u'Новое полное имя'; editor.data.Rows[4]['C3']=u'Новое краткое'
+    draft=copy.deepcopy(editor.raw_rows()); manager.corrupt=mode
+    result=editor.do_apply()
+    if mode=='description_label':
+        assert result and transactions[-1].status==Status.Committed,editor.Notice.Text
+        assert manager.native_headers==['']+value_headers[1:] and manager.native_rows==draft and not editor.dirty()
+        assert manager.native_rows[4][0]==value_rows[4][0]
+    else:
+        assert not result and reason in editor.Notice.Text,(mode,editor.Notice.Text)
+        assert transactions[-1].status==Status.RolledBack and manager.native_headers==value_headers and manager.native_rows==value_rows
+        assert editor.raw_rows()==draft and editor.dirty()
+print('PASS: actual value-only Apply 20x8 accepts Revit description-label normalization; rejects first-cell, name/type/unit, row/column and text changes with exact rollback reason')
+editor.notify(''); manager.reset(); assert editor.load_table(name),editor.Notice.Text
+
 # Enough data to force WPF row and column recycling; only visible display blocks are recolored.
 large=[list(editor.raw_rows()[0]) for _ in range(12500)]
+for i,r in enumerate(large): r[0]=u'Строка {} width'.format(i); r[2]=u'Наименование ABC-{}'.format(i)
 large[0][1]=u'НачалоStart'; large[-1][1]=u'КонецEnd12'
 editor.baseline_headers=list(editor.headers); editor.baseline=copy.deepcopy(large)
-editor.set_rows(large,list(range(len(large)))); render()
+start=time.time(); editor.set_rows(large,list(range(len(large)))); render(); print('Large grid and automatic sizes {:.3f}s'.format(time.time()-start))
 assert_colored(content(0,1),large[0][1]); assert_colored(content(len(large)-1,1),large[-1][1])
 editor.AlphabetHighlight.IsChecked=False; render(); assert content(0,1).Text==large[0][1]
 editor.AlphabetHighlight.IsChecked=True; render(); assert_colored(content(len(large)-1,1),large[-1][1])

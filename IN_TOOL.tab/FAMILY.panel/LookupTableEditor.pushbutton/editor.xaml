@@ -139,12 +139,22 @@
    </Grid>
   </Border>
   <Border Background="White" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="6" Padding="8,5" Margin="0,0,0,8">
-   <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-    <TextBlock Text="Таблица" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,10,0"/>
-    <ComboBox Name="TablePicker" Grid.Column="1" Margin="0,0,12,0" ToolTip="Выбрать таблицу поиска"/>
-    <TextBlock Name="TableState" Grid.Column="2" Text="Таблица не выбрана" Foreground="#64748B" VerticalAlignment="Center"/>
-    <TextBlock Name="FamilySubtitle" Grid.Column="3" Text="Семейство" Foreground="#64748B" VerticalAlignment="Center" Margin="12,0,0,0" MaxWidth="180" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-   </Grid>
+   <WrapPanel>
+    <StackPanel Orientation="Horizontal" Margin="0,0,12,0">
+      <TextBlock Text="Таблица" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,8,0"/>
+      <ComboBox Name="TablePicker" Width="250" ToolTip="Выбрать таблицу поиска"/>
+    </StackPanel>
+    <StackPanel Orientation="Horizontal" Margin="0,0,12,0">
+      <TextBox Name="SearchBox" Width="145" Margin="0,0,5,0" VerticalContentAlignment="Center" ToolTip="Поиск по таблице"/>
+      <Button Name="SearchButton" Click="find_next" Content="Найти далее" ToolTip="Найти следующее совпадение" Margin="0,0,5,0"/>
+      <Button Name="ReplaceButton" Click="open_replace" Content="Заменить…" ToolTip="Найти и заменить (Ctrl+H)" Margin="0"/>
+      <TextBlock Name="SearchHint" Foreground="#64748B" VerticalAlignment="Center" Margin="7,0,0,0" MaxWidth="110" TextTrimming="CharacterEllipsis"/>
+    </StackPanel>
+    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+      <TextBlock Name="TableState" Text="Таблица не выбрана" Foreground="#64748B" VerticalAlignment="Center"/>
+      <TextBlock Name="FamilySubtitle" Text="Семейство" Foreground="#64748B" VerticalAlignment="Center" Margin="12,0,0,0" MaxWidth="145" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+    </StackPanel>
+   </WrapPanel>
   </Border>
   <WrapPanel Margin="0,0,0,8">
    <StackPanel Name="TableActions" Orientation="Horizontal" Margin="0,0,6,0">
@@ -154,7 +164,6 @@
     <Button Name="DeleteColumnButton" Padding="7,5" Click="delete_column" ToolTip="Удалить выбранный столбец"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M2,2 L14,2 L14,14 L2,14 Z M6,2 L6,14 M9,8 L13,8"/><TextBlock Text="Удалить столбец"/></StackPanel></Button>
     <CheckBox Name="AlphabetHighlight" Content="Подсветка кириллицы" IsChecked="False" VerticalAlignment="Center" Margin="5,0,0,0" ToolTip="Кириллица — зелёным, латиница — красным. Цифры и знаки не окрашиваются. Данные не меняются."/>
    </StackPanel>
-   <StackPanel Orientation="Horizontal"><TextBlock Name="SearchHint" Foreground="#64748B" VerticalAlignment="Center" Margin="0,0,8,0" MaxWidth="110" TextTrimming="CharacterEllipsis"/><TextBox Name="SearchBox" Width="140" Margin="0,0,5,0" ToolTip="Поиск по таблице"/><Button Name="SearchButton" Click="find_next" Content="Найти далее" ToolTip="Найти следующее совпадение" Margin="0,0,5,0"/><Button Name="ReplaceButton" Click="open_replace" Content="Заменить…" ToolTip="Найти и заменить (Ctrl+H)" Margin="0"/></StackPanel>
   </WrapPanel>
  </StackPanel>
  <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
@@ -162,9 +171,9 @@
    <TextBlock Name="WorkText" Foreground="#475569" Margin="0,0,0,4"/>
    <ProgressBar Name="WorkProgress" Height="5" Foreground="#2563EB" Background="#E2E8F0"/>
   </StackPanel>
-  <TextBlock Name="Notice" Foreground="#64748B" TextWrapping="Wrap" Margin="0,0,0,4"/>
-  <DockPanel LastChildFill="False"><Button Name="ApplyButton" DockPanel.Dock="Right" Style="{StaticResource Primary}" Click="apply" Content="Применить к семейству" Margin="5,0,0,0"/><Button Name="ImportButton" DockPanel.Dock="Right" Click="import_csv" Margin="5,0,0,0"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M8,2 L8,10 M5,7 L8,10 11,7 M2,11 L2,14 14,14 14,11"/><TextBlock Text="Импорт Excel/CSV"/></StackPanel></Button><Button Name="ExportButton" DockPanel.Dock="Right" Click="export_csv" Margin="5,0,0,0"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M8,10 L8,2 M5,5 L8,2 11,5 M2,11 L2,14 14,14 14,11"/><TextBlock Text="Экспорт Excel/CSV"/></StackPanel></Button><TextBlock Name="Status" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B" TextWrapping="Wrap"/></DockPanel>
+  <TextBlock Name="Notice" Visibility="Collapsed" Foreground="#64748B" TextWrapping="Wrap" Margin="0,0,0,4"/>
+  <DockPanel LastChildFill="False"><Button Name="ApplyButton" DockPanel.Dock="Right" Style="{StaticResource Primary}" Click="apply" Content="Применить к семейству" Margin="5,0,0,0"/><Button Name="ImportButton" DockPanel.Dock="Right" Click="import_csv" Margin="5,0,0,0"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M8,2 L8,10 M5,7 L8,10 11,7 M2,11 L2,14 14,14 14,11"/><TextBlock Text="Импорт Excel/CSV"/></StackPanel></Button><Button Name="ExportButton" DockPanel.Dock="Right" Click="export_csv" Margin="5,0,0,0"><StackPanel Orientation="Horizontal"><Path Style="{StaticResource Icon}" Data="M8,10 L8,2 M5,5 L8,2 11,5 M2,11 L2,14 14,14 14,11"/><TextBlock Text="Экспорт Excel/CSV"/></StackPanel></Button><TextBlock Name="Status" Visibility="Collapsed" DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#64748B" TextWrapping="Wrap"/></DockPanel>
  </StackPanel>
- <Grid><DataGrid Name="Grid" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False" CanUserReorderColumns="False" CanUserResizeColumns="True" EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling" SelectionUnit="CellOrRowHeader" SelectionMode="Extended" ClipboardCopyMode="ExcludeHeader" RowHeight="28" Background="White" BorderBrush="#CBD5E1" BorderThickness="1" AlternatingRowBackground="#F8FAFC" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E2E8F0"/><TextBlock Name="EmptyState" Text="Выберите таблицу" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/></Grid>
+ <Grid><DataGrid Name="Grid" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False" CanUserReorderColumns="False" CanUserResizeColumns="True" EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling" SelectionUnit="CellOrRowHeader" SelectionMode="Extended" ClipboardCopyMode="ExcludeHeader" RowHeight="24" Background="White" BorderBrush="#CBD5E1" BorderThickness="1" AlternatingRowBackground="#F8FAFC" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E2E8F0"/><TextBlock Name="EmptyState" Text="Выберите таблицу" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/></Grid>
 </DockPanel>
 </Window>
