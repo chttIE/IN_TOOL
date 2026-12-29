@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import unicode_literals
-import os, sys, types, copy, time, tempfile
+import os, sys, types, copy, time, tempfile, codecs
 import clr
 clr.AddReference('PresentationFramework')
 clr.AddReference('PresentationCore')
@@ -13,7 +13,7 @@ from System import Action
 from System.Windows import Window, Visibility, Rect, Point, RoutedEventArgs, DependencyProperty, WindowStartupLocation
 from System.Windows.Controls import TextBlock, TextBox, DataGridCell, ContentPresenter, DataGridLength, ScrollViewer
 from System.Windows.Controls.Primitives import ButtonBase, DataGridColumnHeader
-from System.Windows.Input import ModifierKeys
+from System.Windows.Input import ModifierKeys, Key
 from System.Windows.Threading import DispatcherPriority
 from System.Windows.Media import PixelFormats, DrawingVisual, VisualTreeHelper, VisualBrush, Stretch, BrushMappingMode
 from System.Windows.Media.Imaging import RenderTargetBitmap, PngBitmapEncoder, BitmapFrame
@@ -78,18 +78,29 @@ class Manager(object):
         self.native_headers=copy.deepcopy(headers); self.native_rows=copy.deepcopy(rows)
         self.csv_headers=copy.deepcopy(exported_headers); self.csv_rows=copy.deepcopy(exported_rows)
         self.failure=None; self.corrupt=None; self.tables=[]; self.export_calls=0; self.import_calls=0; self.existing=True
+        self.export_encoding='utf-8-sig'; self.imported_encodings=[]; self.ignore_utf8_bom=False; self.rollback_pending=False
     def GetAllSizeTableNames(self): return [u'Я_Вторая', name]
     def HasSizeTable(self,value): return self.existing and value==name
     def GetSizeTable(self,value):
         table=Table(self); self.tables.append(table); return table
     def ExportSizeTable(self,value,path):
         self.export_calls+=1
-        with open(path,'wb') as stream: stream.write(model.encode_csv(self.csv_headers,self.csv_rows,';', 'utf-8-sig'))
+        with open(path,'wb') as stream: stream.write(model.encode_csv(self.csv_headers,self.csv_rows,';', self.export_encoding))
         return True
     def RemoveSizeTable(self,value): self.existing=False; return True
     def ImportSizeTable(self,doc,path,info):
         self.import_calls+=1
-        with open(path,'rb') as stream: h,r,_,_=model.parse_csv(stream.read())
+        # Match Autodesk's documented non-BOM ANSI and BOM-aware Unicode importer.
+        with open(path,'rb') as stream: raw=stream.read()
+        if raw.startswith(codecs.BOM_UTF8):
+            self.imported_encodings.append('utf-8-sig')
+            if self.ignore_utf8_bom: raw=raw[len(codecs.BOM_UTF8):].decode('cp1251','replace').encode('utf-8-sig')
+        elif raw.startswith((codecs.BOM_UTF16_LE,codecs.BOM_UTF16_BE)):
+            self.imported_encodings.append('utf-16')
+        else:
+            self.imported_encodings.append('ansi')
+            raw=raw.decode('cp1251','replace').encode('utf-8-sig')
+        h,r,_,_=model.parse_csv(raw)
         self.csv_headers=copy.deepcopy(h); self.csv_rows=copy.deepcopy(r)
         self.native_headers=copy.deepcopy(h); self.native_rows=copy.deepcopy(r); self.existing=True
         if self.corrupt=='value': self.native_rows[0][2]='CORRUPTED_NATIVE_ONLY'
@@ -105,7 +116,7 @@ class Manager(object):
             self.native_rows=[r[:-1] for r in self.native_rows]; self.csv_rows=[r[:-1] for r in self.csv_rows]
         return True
 manager=Manager()
-class Status(object): Started,Committed,RolledBack=range(3)
+class Status(object): Started,Committed,RolledBack,Pending=range(4)
 transactions=[]
 class Transaction(object):
     def __init__(self,doc,name): self.status=None; transactions.append(self)
@@ -115,6 +126,8 @@ class Transaction(object):
     def GetStatus(self): return self.status
     def Commit(self): self.status=Status.Committed; return self.status
     def RollBack(self):
+        if manager.rollback_pending:
+            self.status=Status.Pending; return
         manager.native_headers,manager.native_rows,manager.csv_headers,manager.csv_rows,manager.existing=self.snapshot
         self.status=Status.RolledBack
 class Managers(object):
@@ -175,11 +188,12 @@ def assert_colored(block, value):
     assert actual==expected_runs,(actual,expected_runs)
 
 
-def screenshot(filename):
-    panel=editor.Content
+def screenshot(filename, window=None):
+    window=window or editor
+    panel=window.Content
     width,height=panel.ActualWidth,panel.ActualHeight
     bitmap=RenderTargetBitmap(int(width+32),int(height+32),96,96,PixelFormats.Pbgra32)
-    background=DrawingVisual(); d=background.RenderOpen(); d.DrawRectangle(editor.Background,None,Rect(0,0,bitmap.PixelWidth,bitmap.PixelHeight))
+    background=DrawingVisual(); d=background.RenderOpen(); d.DrawRectangle(window.Background,None,Rect(0,0,bitmap.PixelWidth,bitmap.PixelHeight))
     brush=VisualBrush(panel); brush.Stretch=Stretch.Fill; brush.ViewboxUnits=BrushMappingMode.Absolute; brush.Viewbox=Rect(panel.Margin.Left,panel.Margin.Top,width,height)
     d.DrawRectangle(brush,None,Rect(16,16,width,height)); d.Close(); bitmap.Render(background)
     encoder=PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap)); stream=FileStream(os.path.join(OUT,filename),FileMode.Create)
@@ -300,11 +314,46 @@ for row in editor.active_rows(): row['C{}'.format(len(editor.headers)-1)]='0'
 editor.select_header(editor.Grid.Columns[0],getattr(ModifierKeys,'None')); assert not editor.DeleteColumnButton.IsEnabled
 snapshot=(list(editor.headers),editor.raw_rows()); editor.delete_column(None,None); assert snapshot==(editor.headers,editor.raw_rows())
 editor.select_header(editor.Grid.Columns[1],getattr(ModifierKeys,'None')); assert editor.DeleteColumnButton.IsEnabled
+# Real styled dialogs and keyboard/close defaults, then deterministic outcomes for workflow checks.
+original_ask=ns['ask_confirmation']; original_confirm=ns['ConfirmDialog']; Result=ns['MessageBoxResult']
+for action, cancel, expected_answer in [('yes','Отмена',Result.Yes),('no','Отмена',Result.No),('cancel','Отмена',Result.Cancel),('escape','Отмена',Result.Cancel),('escape',None,Result.No),('close',None,Result.No)]:
+    d=original_confirm(editor,u'Несохранённые изменения',u'В таблице есть изменения. Применить их к семейству?',u'Применить',u'Не сохранять',cancel)
+    d.WindowStartupLocation=WindowStartupLocation.Manual; d.Left=-10000; d.Top=-10000; d.ShowActivated=False
+    def choose_dialog():
+        assert d.Owner==editor and d.safe_button.IsDefault
+        assert d.CancelButton.Visibility==(Visibility.Visible if cancel else Visibility.Collapsed)
+        if action=='yes': screenshot('lookup_confirm_apply.png',d)
+        if action in ('yes','no','cancel'):
+            button={'yes':d.YesButton,'no':d.NoButton,'cancel':d.CancelButton}[action]
+            button.RaiseEvent(RoutedEventArgs(ButtonBase.ClickEvent,button))
+        elif action=='escape':
+            key=Obj(); key.Key=Key.Escape; key.Handled=False; d.on_key_down(None,key); assert key.Handled
+        else: d.Close()
+    d.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(choose_dialog)); d.ShowDialog(); assert d.answer==expected_answer,(action,d.answer)
+replace_dialog=ns['ReplaceDialog'](editor); replace_dialog.WindowStartupLocation=WindowStartupLocation.Manual; replace_dialog.Left=-10000; replace_dialog.Top=-10000; replace_dialog.ShowActivated=False
+class AutoNestedConfirm(original_confirm):
+    def __init__(self,parent,*args):
+        original_confirm.__init__(self,parent,*args)
+        assert self.Owner==replace_dialog and self.YesButton.Style==editor.Resources['Primary']
+        self.WindowStartupLocation=WindowStartupLocation.Manual; self.Left=-10000; self.Top=-10000; self.ShowActivated=False
+        def choose_nested(): screenshot('lookup_confirm_replace.png',self); self.choose_no(None,None)
+        self.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(choose_nested))
+ns['ConfirmDialog']=AutoNestedConfirm
+def nested_call():
+    answer=original_ask(replace_dialog,u'Заменить всё',u'Заменить все совпадения в черновике?',u'Заменить всё',u'Отмена'); assert answer==Result.No
+    replace_dialog.Close()
+replace_dialog.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,Action(nested_call)); replace_dialog.ShowDialog(); ns['ConfirmDialog']=original_confirm
 class Confirm(object):
-    response=ns['MessageBoxResult'].No
+    response=Result.No
     @staticmethod
-    def Show(*args): return Confirm.response
-ns['MessageBox']=Confirm
+    def Show(*args, **kwargs): return Confirm.response
+ns['ask_confirmation']=Confirm.Show
+Confirm.response=Result.Cancel; assert ns['Editor'].may_leave(editor)==False
+Confirm.response=Result.No; assert ns['Editor'].may_leave(editor)==True
+saved_apply=editor.do_apply; confirmed=[]; editor.do_apply=lambda: confirmed.append(True) or True
+Confirm.response=Result.Yes; assert ns['Editor'].may_leave(editor)==True and confirmed==[True]
+editor.do_apply=saved_apply; Confirm.response=Result.No
+print('PASS: styled owner-modal Yes/No/Cancel, Esc and close safe defaults, nested replace owner, unsaved-choice semantics')
 editor.delete_column(None,None); assert snapshot==(editor.headers,editor.raw_rows())
 Confirm.response=ns['MessageBoxResult'].Yes
 editor.delete_column(None,None); render()
@@ -339,6 +388,52 @@ for mode, reason in [('description_label',''),('description_value','строке
         assert transactions[-1].status==Status.RolledBack and manager.native_headers==value_headers and manager.native_rows==value_rows
         assert editor.raw_rows()==draft and editor.dirty()
 print('PASS: actual value-only Apply 20x8 accepts Revit description-label normalization; rejects first-cell, name/type/unit, row/column and text changes with exact rollback reason')
+
+# Reproduce the actual Cyrillic corruption with no BOM, then validate the new transaction path.
+enc_headers=list(value_headers); enc_headers[1]=u'Производитель_Запорный клапан##OTHER##'
+enc_rows=copy.deepcopy(value_rows)
+for i,r in enumerate(enc_rows): r[1]=u'Производитель ООО {}'.format(i)
+def prepare_encoding_trial(ignore_utf8=False, pending=False, ascii_headers=False):
+    selected_headers=([u'Description']+[u'C{}##{}'.format(i,h.split('##',1)[1]) for i,h in enumerate(enc_headers[1:],1)]) if ascii_headers else enc_headers
+    manager.reset(); manager.native_headers=copy.deepcopy(selected_headers); manager.csv_headers=copy.deepcopy(selected_headers)
+    manager.native_rows=copy.deepcopy(enc_rows); manager.csv_rows=copy.deepcopy(enc_rows)
+    manager.export_encoding='utf-8'; manager.ignore_utf8_bom=ignore_utf8; manager.rollback_pending=pending
+    assert editor.load_table(name),editor.Notice.Text
+    assert editor.encoding=='utf-8' and editor.headers==selected_headers and editor.raw_rows()==enc_rows
+    editor.data.Rows[4]['C2']=u'Клапан Ёж µ Ø é Ω'; editor.data.Rows[4]['C3']=u'Краткое имя ABC'
+    return copy.deepcopy(editor.raw_rows())
+enc_draft=prepare_encoding_trial()
+legacy_path=os.path.join(OUT,model.table_name(name)+'.csv'); verification=os.path.join(OUT,'qa_verify_encoding.csv')
+with open(legacy_path,'wb') as stream: stream.write(model.encode_csv(enc_headers,enc_draft,',','utf-8'))
+try:
+    model.apply_table(doc,pyrevit.DB,name,legacy_path,lambda manager: model.verify_recovered_export(manager,name,verification,enc_headers,enc_draft,db=pyrevit.DB))
+    raise AssertionError('Unmarked UTF-8 incorrectly accepted')
+except model.ImportEncodingError:
+    assert transactions[-1].status==Status.RolledBack and manager.imported_encodings==['ansi']
+    assert manager.native_headers==enc_headers and manager.native_rows==enc_rows
+assert editor.do_apply(),editor.Notice.Text
+assert manager.imported_encodings==['ansi','utf-8-sig'] and manager.native_headers==enc_headers and manager.native_rows==enc_draft and not editor.dirty()
+class CsvSaveDialog(object):
+    def ShowDialog(self):
+        self.FileName=os.path.join(OUT,model.table_name(name)+'.csv'); return True
+saved_dialog=ns['SaveFileDialog']; ns['SaveFileDialog']=CsvSaveDialog
+editor.export_csv(None,None); ns['SaveFileDialog']=saved_dialog
+with open(os.path.join(OUT,model.table_name(name)+'.csv'),'rb') as stream: exported_csv=stream.read()
+assert exported_csv.startswith(codecs.BOM_UTF8) and model.parse_csv(exported_csv)[:2]==(enc_headers,enc_draft)
+
+enc_draft=prepare_encoding_trial(ignore_utf8=True); tx_start=len(transactions)
+assert editor.do_apply(),editor.Notice.Text
+assert manager.imported_encodings==['utf-8-sig','utf-16'] and [tx.status for tx in transactions[tx_start:]]==[Status.RolledBack,Status.Committed]
+assert manager.native_headers==enc_headers and manager.native_rows==enc_draft and not editor.dirty()
+# ASCII metadata cannot trigger the header branch; test the verifier's exact text-cell detection.
+enc_draft=prepare_encoding_trial(ignore_utf8=True,ascii_headers=True); ascii_schema=list(editor.headers); tx_start=len(transactions)
+assert editor.do_apply(),editor.Notice.Text
+assert manager.imported_encodings==['utf-8-sig','utf-16'] and [tx.status for tx in transactions[tx_start:]]==[Status.RolledBack,Status.Committed]
+assert manager.native_headers==ascii_schema and manager.native_rows==enc_draft and not editor.dirty()
+enc_draft=prepare_encoding_trial(ignore_utf8=True,pending=True); tx_start=len(transactions)
+assert not editor.do_apply() and u'Повтор импорта запрещён' in editor.Notice.Text
+assert manager.imported_encodings==['utf-8-sig'] and len(transactions)==tx_start+1 and transactions[-1].status==Status.Pending and editor.dirty()
+print('PASS: actual Cyrillic mojibake from unmarked UTF-8 reproduces; signed CSV export + UTF-8 BOM apply exact; UTF-16 BOM fallback on headers or text only after rollback; no retry when rollback unconfirmed')
 editor.notify(''); manager.reset(); assert editor.load_table(name),editor.Notice.Text
 
 # Enough data to force WPF row and column recycling; only visible display blocks are recolored.

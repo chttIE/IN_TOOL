@@ -25,6 +25,30 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.alphabet_runs(''), [])
         self.assertEqual(model.alphabet_runs('е\u0308a\u0301 ²'), [('cyrillic','е\u0308'), ('latin','a\u0301'), (None,' ²')])
 
+    def test_revit_import_csv_always_has_unicode_signature(self):
+        import codecs
+        headers = ['', 'Производитель_Запорный клапан##OTHER##', 'ADSK_Наименование##OTHER##']
+        rows = [['Описание', 'Текст латиница ABC', 'Клапан Ёж µ Ø é Ω']]
+        # Revit 2021.1+ reads Unicode only when the file has a BOM; otherwise uses ANSI.
+        previous = model.encode_csv(headers, rows, ',', 'utf-8')
+        wrong = previous.decode('cp1251', errors='replace')
+        self.assertIn('Рџ', wrong)
+        self.assertNotEqual(wrong, previous.decode('utf-8'))
+        for encoding, signature in (('utf-8-sig', codecs.BOM_UTF8), ('utf-16', codecs.BOM_UTF16_LE)):
+            data = model.encode_revit_csv(headers, rows, ',', encoding)
+            self.assertTrue(data.startswith(signature))
+            self.assertEqual(model.parse_csv(data)[:2], (headers, rows))
+        self.assertTrue(model.encode_revit_csv(headers, rows).startswith(codecs.BOM_UTF8))
+        with self.assertRaises(ValueError): model.encode_revit_csv(headers, rows, ',', 'cp1251')
+
+    def test_encoding_mismatch_requires_exact_mojibake_evidence(self):
+        original = 'Производитель_Запорный клапан'
+        self.assertTrue(model.is_utf8_mojibake(original, original.encode('utf-8').decode('cp1251')))
+        self.assertTrue(model.is_utf8_mojibake(original, original.encode('utf-8').decode('cp1252', errors='replace')))
+        self.assertFalse(model.is_utf8_mojibake(original, original))
+        self.assertFalse(model.is_utf8_mojibake(original, 'Другая строка'))
+        self.assertFalse(model.is_utf8_mojibake('Рџ', 'П'))  # never reverse or guess user-provided text
+
     def test_column_width_samples_include_longest_and_wide_values(self):
         samples = model.column_width_samples([['iiiiiiiiiiiiii', '12'], ['WWWWWWWWW', '123456789012345'], ['abc','0']], 2)
         self.assertIn('iiiiiiiiiiiiii', samples[0])

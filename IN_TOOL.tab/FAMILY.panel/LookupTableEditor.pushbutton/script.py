@@ -11,7 +11,7 @@ clr.AddReference('System.Data')
 clr.AddReference('System.Windows.Forms')
 from System import String, Array, Object, Action
 from System.Data import DataTable, DataRowState
-from System.Windows import MessageBox, MessageBoxButton, MessageBoxResult, Visibility, SystemParameters, DependencyProperty, RoutedEventHandler, VerticalAlignment, FlowDirection, FontWeights, FontStyles, FontStretches, SystemColors
+from System.Windows import MessageBoxResult, Visibility, SystemParameters, DependencyProperty, RoutedEventHandler, VerticalAlignment, FlowDirection, FontWeights, FontStyles, FontStretches, SystemColors
 from System.Windows.Input import Keyboard, Key, ModifierKeys
 from System.Windows.Media import Brushes, SolidColorBrush, Color, FormattedText, Typeface
 from System.Globalization import CultureInfo
@@ -411,7 +411,9 @@ class Editor(forms.WPFWindow):
         try:
             if not self.dirty(): return True
         except Exception as error: self.error(error); return False
-        answer = MessageBox.Show('Применить изменения к семейству?\n«Нет» — отбросить изменения.', 'Таблицы поиска', MessageBoxButton.YesNoCancel)
+        answer = ask_confirmation(self, 'Несохранённые изменения',
+                                  'В таблице есть изменения. Применить их к семейству?',
+                                  'Применить', 'Не сохранять', 'Отмена')
         return False if answer == MessageBoxResult.Cancel else self.do_apply() if answer == MessageBoxResult.Yes else True
 
     def on_closing(self, sender, args):
@@ -563,7 +565,7 @@ class Editor(forms.WPFWindow):
             headers, reduced_rows = model.remove_column(self.headers, rows, index)
             if any(row[index] != '' for row in rows) or self.headers[index] in self.baseline_headers:
                 message = 'Удалить столбец «{}» из черновика?\nБудут удалены его значения. Проверьте связанные формулы size_lookup перед применением.'.format(self.headers[index].split('##',1)[0])
-                if MessageBox.Show(message, 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return
+                if ask_confirmation(self, 'Удалить столбец', message, 'Удалить', 'Отмена', danger=True) != MessageBoxResult.Yes: return
             row, _ = self.current_position()
             self.change_columns(headers, reduced_rows)
             if reduced_rows: self.focus_cell(max(0, row), min(index,len(headers)-1))
@@ -581,7 +583,8 @@ class Editor(forms.WPFWindow):
             model.validate_import(self.name, self.headers, path, headers)
             show_work(self,'Сравнение с исходной таблицей…')
             sources = model.align_rows(self.baseline_for_schema(), rows)
-            if (self.headers != self.baseline_headers or self.raw_rows() != self.baseline) and MessageBox.Show('Заменить текущий черновик импортированными данными?', 'Таблицы поиска', MessageBoxButton.YesNo) != MessageBoxResult.Yes: return False
+            if (self.headers != self.baseline_headers or self.raw_rows() != self.baseline) and ask_confirmation(
+                    self, 'Заменить черновик', 'Заменить текущие правки импортированными данными?', 'Заменить', 'Отмена') != MessageBoxResult.Yes: return False
             self.set_rows(rows, sources, lambda m,d,t: show_work(self,m,d,t)); self.notify('Файл загружен в черновик.'); return True
         except Exception as error: self.error(error); return False
         finally: hide_work(self)
@@ -611,7 +614,7 @@ class Editor(forms.WPFWindow):
                 data = excel.encode_xlsx(self.headers, rows)
             else:
                 separator = model.safe_revit_separator(self.headers, rows, self.delimiter) if self.recovered else self.delimiter
-                data = model.encode_csv(self.headers, rows, separator, self.encoding)
+                data = model.encode_revit_csv(self.headers, rows, separator)
             with open(path, 'wb') as stream: stream.write(data)
             self.notify('Сохранено: ' + path)
             if is_excel:
@@ -633,14 +636,21 @@ class Editor(forms.WPFWindow):
             if self.headers == self.baseline_headers and rows == self.baseline:
                 self.notify('Изменений нет.'); return True
             separator = model.safe_revit_separator(self.headers, rows, self.delimiter) if self.recovered else self.delimiter
-            data = model.encode_csv(self.headers, rows, separator, self.encoding)
-            folder = tempfile.mkdtemp(); path = os.path.join(folder, model.table_name(self.name) + '.csv')
-            with open(path, 'wb') as stream: stream.write(data)
-            def verify(imported):
-                show_work(self,'Контрольный экспорт Revit…')
-                model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows, db=DB)
-            show_work(self,'Импорт таблицы в Revit…')
-            model.apply_table(self.doc, DB, self.name, path, verify)
+            folder = tempfile.mkdtemp()
+            for i, encoding in enumerate(model.REVIT_CSV_ENCODINGS):
+                attempt = os.path.join(folder, str(i)); os.mkdir(attempt)
+                path = os.path.join(attempt, model.table_name(self.name) + '.csv')
+                data = model.encode_revit_csv(self.headers, rows, separator, encoding)
+                with open(path, 'wb') as stream: stream.write(data)
+                def verify(imported):
+                    show_work(self,'Контрольный экспорт Revit…')
+                    model.verify_recovered_export(imported, self.name, os.path.join(attempt, 'verify.csv'), self.headers, rows, db=DB)
+                show_work(self,'Импорт таблицы в Revit…' if i == 0 else 'Повтор импорта в UTF-16 с BOM…')
+                try:
+                    model.apply_table(self.doc, DB, self.name, path, verify)
+                    break
+                except model.ImportEncodingError:
+                    if i == len(model.REVIT_CSV_ENCODINGS)-1: raise
             if self.project:
                 show_work(self,'Загрузка семейства в проект…')
                 if self.doc.LoadFamily(self.project, SafeLoadOptions(self.doc.OwnerFamily.Name)) is None:
@@ -775,6 +785,45 @@ class Editor(forms.WPFWindow):
             self.find_next(sender, args); args.Handled = True
 
 
+def ask_confirmation(owner, title, prompt, yes, no, cancel=None, danger=False):
+    dialog = ConfirmDialog(owner, title, prompt, yes, no, cancel, danger)
+    dialog.ShowDialog()
+    return dialog.answer
+
+
+class ConfirmDialog(forms.WPFWindow):
+    def __init__(self, owner, title, prompt, yes, no, cancel=None, danger=False):
+        forms.WPFWindow.__init__(self, 'confirm.xaml')
+        self.Owner = owner
+        theme = getattr(owner, 'editor', owner)
+        self.Resources.MergedDictionaries.Add(theme.Resources)
+        self.YesButton.Style = theme.Resources['Primary']
+        if danger:
+            self.YesButton.Background = self.YesButton.BorderBrush = frozen_brush(185, 28, 28)
+        self.Title = title; self.Prompt.Text = prompt
+        self.YesButton.Content = yes; self.NoButton.Content = no
+        self.CancelButton.Visibility = Visibility.Visible if cancel else Visibility.Collapsed
+        if cancel: self.CancelButton.Content = cancel
+        self.default_answer = MessageBoxResult.Cancel if cancel else MessageBoxResult.No
+        self.answer = self.default_answer
+        self.safe_button = self.CancelButton if cancel else self.NoButton
+        self.safe_button.IsDefault = True
+        self.Loaded += self.focus_safe
+        self.PreviewKeyDown += self.on_key_down
+
+    def focus_safe(self, sender, args):
+        self.safe_button.Focus()
+
+    def choose_yes(self, sender, args): self.answer = MessageBoxResult.Yes; self.DialogResult = True
+    def choose_no(self, sender, args): self.answer = MessageBoxResult.No; self.DialogResult = False
+    def choose_cancel(self, sender, args): self.answer = MessageBoxResult.Cancel; self.DialogResult = False
+
+    def on_key_down(self, sender, args):
+        if args.Key == Key.Escape:
+            args.Handled = True
+            self.answer = self.default_answer; self.DialogResult = False
+
+
 class ColumnDialog(forms.WPFWindow):
     def __init__(self, editor):
         forms.WPFWindow.__init__(self, 'column.xaml')
@@ -891,7 +940,7 @@ class ReplaceDialog(forms.WPFWindow):
         if not hits: return
         count = len(hits)
         prompt = 'Заменить совпадения в {} ячейках? Изменится только черновик таблицы. Проверьте результат перед применением к семейству.'.format(count)
-        if MessageBox.Show(self, prompt, 'Заменить все', MessageBoxButton.YesNo) != MessageBoxResult.Yes:
+        if ask_confirmation(self, 'Заменить всё', prompt, 'Заменить всё', 'Отмена') != MessageBoxResult.Yes:
             return
         try:
             changed = self.editor.replace_cells(hits, self.rows, lambda m,d,t: show_work(self,m,d,t))

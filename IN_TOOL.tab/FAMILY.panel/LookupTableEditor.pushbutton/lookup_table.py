@@ -87,6 +87,19 @@ class CsvWidthError(ValueError):
     pass
 
 
+class ImportEncodingError(ValueError):
+    """The native import returned recognizable UTF-8 bytes interpreted as ANSI."""
+
+
+def is_utf8_mojibake(expected, actual):
+    if expected == actual or all(ord(char) < 128 for char in expected): return False
+    data = expected.encode('utf-8')
+    for encoding in ('cp1251', 'cp1252', 'latin-1'):
+        if data.decode(encoding, 'replace') == actual:
+            return True
+    return False
+
+
 def is_numeric_header(header):
     parts = header.split('##')
     return (len(parts) == 3 and bool(parts[1].strip()) and
@@ -357,6 +370,8 @@ def verify_recovered_export(manager, name, path, headers, rows, db=None):
         if len(left) != 3 or len(right) != 3:
             fail('неполные метаданные столбца {}'.format(i))
         if left[0] != right[0]:
+            if is_utf8_mojibake(left[0], right[0]):
+                raise ImportEncodingError('Контрольный экспорт: неверная кодировка имени столбца {}; изменения отменены.'.format(i))
             fail('имя столбца {}: ожидалось «{}», получено «{}»'.format(i, left[0][:120], right[0][:120]))
         for index, field in ((1,'тип'), (2,'единица')):
             if left[index].strip().upper() != right[index].strip().upper():
@@ -364,6 +379,8 @@ def verify_recovered_export(manager, name, path, headers, rows, db=None):
     for i, (expected, actual) in enumerate(zip(rows, actual_rows)):
         for j, (a, b) in enumerate(zip(expected, actual)):
             if not _equal_cell(headers[j], a, b):
+                if not is_numeric_header(headers[j]) and is_utf8_mojibake(a,b):
+                    raise ImportEncodingError('Контрольный экспорт: неверная кодировка значения в строке {}, столбце {}; изменения отменены.'.format(i+2,j+1))
                 raise ValueError('Контрольный экспорт: изменилось значение в строке {}, столбце {}; изменения отменены.'.format(i+2,j+1))
 
 
@@ -380,6 +397,17 @@ def encode_csv(headers, rows, delimiter=',', encoding='utf-8'):
         csv.writer(stream, delimiter=delimiter, lineterminator='\r\n').writerows([headers] + rows)
         text = stream.getvalue()
     return text.encode(encoding)
+
+
+REVIT_CSV_ENCODINGS = ('utf-8-sig', 'utf-16')
+
+
+def encode_revit_csv(headers, rows, delimiter=',', encoding='utf-8-sig'):
+    # Autodesk REVIT-153006: Revit 2021.1+ recognizes Unicode CSV only with a BOM.
+    # The source export's encoding is not evidence that the importer understands it.
+    if encoding not in REVIT_CSV_ENCODINGS:
+        raise ValueError('Для CSV Revit необходима кодировка Unicode с BOM.')
+    return encode_csv(headers, rows, delimiter, encoding)
 
 
 def find_replace_hits(rows, query, replacement='', match_case=False, whole_cell=False, scope=None):
@@ -557,6 +585,17 @@ def apply_table(doc, db, name, path, verify=None):
         if tx.Commit() != db.TransactionStatus.Committed:
             raise Exception('Revit не подтвердил транзакцию')
         started = False
+    except ImportEncodingError:
+        # Only a proven rollback may permit a second, differently encoded import.
+        try:
+            if started and tx.GetStatus() == db.TransactionStatus.Started:
+                tx.RollBack()
+            if not started or tx.GetStatus() != db.TransactionStatus.RolledBack:
+                raise ValueError('Revit не подтвердил откат транзакции.')
+        except Exception as failure:
+            raise ValueError('Повтор импорта запрещён: {}'.format(text_type(failure)))
+        started = False
+        raise
     finally:
         if started and tx.GetStatus() == db.TransactionStatus.Started:
             tx.RollBack()
