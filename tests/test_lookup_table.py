@@ -129,6 +129,7 @@ class ModelTests(unittest.TestCase):
             disposed=False
             def AsValueString(self,row,col):
                 return (['B']+['1']*10+['a,b,c,d,e,f,g,h'])[col] if row==4161 else normal[col]
+            def GetColumnHeader(self,col): return type("Header", (), {"Name": headers[col].split("##")[0]})()
             def Dispose(self): self.disposed=True
         table=Table()
         class Manager:
@@ -165,6 +166,15 @@ class ModelTests(unittest.TestCase):
             def ExportSizeTable(self,name,path):
                 pathlib.Path(path).write_bytes(model.encode_csv(h,self.rows,';'))
                 return True
+            def GetSizeTable(self,name):
+                rows=self.rows
+                class Table:
+                    NumberOfRows=len(rows)
+                    NumberOfColumns=len(h)
+                    def GetColumnHeader(self,col): return type("Header", (), {"Name": h[col].split("##")[0]})()
+                    def AsValueString(self,row,col): return rows[row][col]
+                    def Dispose(self): pass
+                return Table()
         manager=Manager()
         with tempfile.TemporaryDirectory() as path:
             filename=str(pathlib.Path(path)/'verify.csv')
@@ -173,6 +183,57 @@ class ModelTests(unittest.TestCase):
                 model.verify_recovered_export(manager,'Table',filename,h,[['x','1','different']])
             with self.assertRaises(ValueError):
                 model.safe_revit_separator(h,[['x','1','a,b;c:d|e']],',')
+
+    def test_native_authority_and_progress(self):
+        headers=['Описание','ADSK_Наименование##other##','Размер_А##number##general']
+        exported=['Описание','ADSK_##other##','##number##general']
+        native_rows=[['описание','Полное_имя', '1']] * 300
+        class Table:
+            NumberOfRows=len(native_rows)
+            NumberOfColumns=3
+            disposed=False
+            calls=0
+            def GetColumnHeader(self,col): return type('Header',(),{'Name': headers[col].split('##')[0]})()
+            def AsValueString(self,row,col):
+                self.calls+=1
+                return native_rows[row][col]
+            def Dispose(self): self.disposed=True
+        table=Table()
+        class Manager:
+            def GetSizeTable(self,name): return table
+        progress=[]
+        result=model.read_revit_csv(model.encode_csv(exported,[['','','1,00']]*300),Manager(),'T',lambda *args: progress.append(args))
+        self.assertEqual(result[0],headers)
+        self.assertEqual(result[1][0],['описание','Полное_имя','1,00'])
+        self.assertTrue(result[4])
+        self.assertEqual(table.calls,900)
+        self.assertTrue(table.disposed)
+        self.assertEqual(len(progress),2)
+        with self.assertRaisesRegex(ValueError,'строка 2, столбец 3'):
+            model.read_revit_csv(model.encode_csv(exported,[['','','2']]*300),Manager(),'T')
+        self.assertTrue(table.disposed)
+        with self.assertRaises(ValueError):
+            model.read_revit_csv(model.encode_csv(['','bad##invalid##x','##number##general'],[['','','1']]*300),Manager(),'T')
+        with self.assertRaises(ValueError):
+            model.read_revit_csv(model.encode_csv(exported,[['','','1']]),Manager(),'T')
+
+    def test_verification_detects_native_corruption(self):
+        import tempfile
+        h=['','Текст##OTHER##']
+        class Table:
+            NumberOfRows=1
+            NumberOfColumns=2
+            def GetColumnHeader(self,col): return type('Header',(),{'Name':'Текст'})()
+            def AsValueString(self,row,col): return ['', 'corrupt'][col]
+            def Dispose(self): pass
+        class Manager:
+            def GetSizeTable(self,name): return Table()
+            def ExportSizeTable(self,name,path):
+                pathlib.Path(path).write_bytes(model.encode_csv(h,[['','expected']]))
+                return True
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                model.verify_recovered_export(Manager(),'T',str(pathlib.Path(folder)/'v.csv'),h,[['','expected']])
 
     def test_find_replace_literal_case_whole_and_scope(self):
         rows=[['Труба, труба','ТРУБА'],['Труба','a.b'],['aXb','a.b a.b']]

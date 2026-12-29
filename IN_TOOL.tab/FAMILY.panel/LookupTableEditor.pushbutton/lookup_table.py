@@ -85,7 +85,7 @@ def _native_row(table, row_index, headers, fields, separator):
     return result if offset == len(fields) else None
 
 
-def parse_csv(data, expected_headers=None, native_table=None):
+def parse_csv(data, expected_headers=None, native_table=None, repaired=None):
     text, encoding = decode_csv(data)
     # The header, not the values (which can contain decimal commas), identifies
     # the separator of a Revit lookup table.
@@ -128,6 +128,7 @@ def parse_csv(data, expected_headers=None, native_table=None):
                                     'Разделитель: {!r}. Проверьте кавычки, лишние разделители и пропущенные ячейки.'.format(
                                         reader.line_num, len(headers), len(row), delimiter))
             row = restored
+            if repaired is not None: repaired[0] = True
         rows.append(row)
     if headers is None:
         raise ValueError('CSV не содержит заголовков')
@@ -136,19 +137,63 @@ def parse_csv(data, expected_headers=None, native_table=None):
     return headers, rows, delimiter, encoding
 
 
-def read_revit_csv(data, manager, name):
+class _NativeCache(object):
+    def __init__(self, table):
+        self.table = table
+        self.NumberOfColumns = table.NumberOfColumns
+        self.NumberOfRows = table.NumberOfRows
+        self.cells = {}
+
+    def AsValueString(self, row, column):
+        key = (row, column)
+        if key not in self.cells:
+            self.cells[key] = self.table.AsValueString(row, column)
+        return self.cells[key]
+
+
+def read_revit_csv(data, manager, name, progress=None):
+    table = manager.GetSizeTable(name)
+    if table is None:
+        raise ValueError('Таблица Revit недоступна.')
     try:
-        return parse_csv(data) + (False,)
-    except CsvWidthError as original:
-        table = manager.GetSizeTable(name)
-        if table is None:
-            raise original
+        native = _NativeCache(table)
+        repaired = [False]
         try:
-            return parse_csv(data, native_table=table) + (True,)
+            headers, rows, delimiter, encoding = parse_csv(data, native_table=native, repaired=repaired)
         except CsvWidthError as failure:
             raise CsvWidthError(text_type(failure) + ' Revit API не подтвердил границы ячеек; данные не изменены.')
-        finally:
-            table.Dispose()
+        for col in range(1, len(headers)):
+            parts = headers[col].split('##')
+            if len(parts) != 3:
+                raise ValueError('Некорректные метаданные заголовка в столбце {}.'.format(col+1))
+            native_header = table.GetColumnHeader(col)
+            native_name = None if native_header is None else native_header.Name
+            if native_name is None or not text_type(native_name).strip():
+                raise ValueError('Пустое имя заголовка Revit в столбце {}.'.format(col+1))
+            corrected = text_type(native_name) + '##' + parts[1] + '##' + parts[2]
+            if corrected != headers[col]: repaired[0] = True
+            headers[col] = corrected
+        validate_headers(headers)
+        total = len(rows) * len(headers)
+        done = 0
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                actual = native.AsValueString(i, j)
+                native.cells.pop((i, j), None)
+                actual = '' if actual is None else text_type(actual)
+                if not _equal_cell(headers[j], value, actual):
+                    parts = headers[j].split('##')
+                    if j and parts[1].upper() in ('NUMBER', 'LENGTH', 'AREA', 'VOLUME', 'ANGLE'):
+                        raise ValueError('Числовое значение CSV и Revit различается: строка {}, столбец {}.'.format(i+2, j+1))
+                    row[j] = actual
+                    repaired[0] = True
+                done += 1
+                if progress and done % 512 == 0:
+                    progress('Проверка данных Revit…', done, total)
+        if progress: progress('Проверка данных Revit…', total, total)
+        return headers, rows, delimiter, encoding, repaired[0]
+    finally:
+        table.Dispose()
 
 
 def safe_revit_separator(headers, rows, preferred):

@@ -14,7 +14,7 @@ from System.Data import DataTable, DataRowState
 from System.Windows import MessageBox, MessageBoxButton, MessageBoxResult, Visibility, SystemParameters
 from System.Windows.Input import Keyboard, Key, ModifierKeys
 from System.Windows.Media import Brushes, SolidColorBrush, Color
-from System.Windows.Controls import DataGridTextColumn, DataGridEditingUnit, DataGridLength
+from System.Windows.Controls import DataGridTextColumn, DataGridEditingUnit, DataGridLength, TextBlock
 from System.Windows.Data import Binding
 from System.Windows.Threading import DispatcherPriority
 from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
@@ -227,7 +227,7 @@ class Editor(forms.WPFWindow):
             for i, header in enumerate(self.headers):
                 key = 'C{}'.format(i); self.data.Columns.Add(key, String)
                 self.data.Columns.Add('Changed{}'.format(i), Boolean).DefaultValue = False
-                col = DataGridTextColumn(); col.Header = header.split('##', 1)[0] or 'Описание'; col.Binding = Binding('[' + key + ']'); col.Width = DataGridLength(180)
+                col = DataGridTextColumn(); label = TextBlock(); label.Text = header.split('##', 1)[0] or 'Описание'; label.ToolTip = header; col.Header = label; col.Binding = Binding('[' + key + ']'); col.Width = DataGridLength(180)
                 style = Style(DataGridCell); style.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.Transparent))
                 trigger = DataTrigger(); trigger.Binding = Binding('[Changed{}]'.format(i)); trigger.Value = True
                 trigger.Setters.Add(Setter(DataGridCell.BackgroundProperty, Brushes.LightYellow)); trigger.Setters.Add(Setter(DataGridCell.ForegroundProperty, Brushes.Black)); style.Triggers.Add(trigger)
@@ -264,7 +264,7 @@ class Editor(forms.WPFWindow):
             show_work(self,'Получение таблицы из Revit…')
             if not manager.ExportSizeTable(name, path): raise ValueError('Не удалось экспортировать таблицу.')
             show_work(self,'Чтение CSV и проверка структуры…')
-            with open(path, 'rb') as stream: headers, rows, delimiter, encoding, recovered = model.read_revit_csv(stream.read(), manager, name)
+            with open(path, 'rb') as stream: headers, rows, delimiter, encoding, recovered = model.read_revit_csv(stream.read(), manager, name, lambda m,d,t: show_work(self,m,d,t))
             self.name = name; self.headers = list(headers); self.delimiter = delimiter; self.encoding = encoding; self.recovered = recovered
             self.baseline = [list(row) for row in rows]; self.set_rows(rows, list(range(len(rows))), lambda m,d,t: show_work(self,m,d,t))
             self.notify('Таблица открыта. Границы ячеек подтверждены Revit API.' if recovered else 'Таблица открыта.'); return True
@@ -378,11 +378,9 @@ class Editor(forms.WPFWindow):
             data = model.encode_csv(self.headers, rows, separator, self.encoding)
             folder = tempfile.mkdtemp(); path = os.path.join(folder, model.table_name(self.name) + '.csv')
             with open(path, 'wb') as stream: stream.write(data)
-            verify = None
-            if self.recovered:
-                def verify(imported):
-                    show_work(self,'Контрольный экспорт Revit…')
-                    model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows)
+            def verify(imported):
+                show_work(self,'Контрольный экспорт Revit…')
+                model.verify_recovered_export(imported, self.name, os.path.join(folder, 'verify.csv'), self.headers, rows)
             show_work(self,'Импорт таблицы в Revit…')
             model.apply_table(self.doc, DB, self.name, path, verify)
             if self.project:
