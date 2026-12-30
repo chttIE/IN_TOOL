@@ -469,17 +469,9 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(set(result['typeRows']), {'11', '14'})
         self.assertTrue(all(not row['type'] for row in rows.values()))
 
-    def test_parameter_origin_is_confirmed_and_family_unknown_not_project(self):
-        class ParameterElement:
-            def GetDefinition(self):
-                return self
-        class SharedParameterElement(ParameterElement): pass
+    def test_parameter_origin_system_shared_and_invalid_ids(self):
         old_db = ns.get('DB')
-        ns['DB'] = types.SimpleNamespace(BuiltInParameter=types.SimpleNamespace(INVALID=-1),
-                                        ParameterElement=ParameterElement, SharedParameterElement=SharedParameterElement)
-        definitions = {101: ParameterElement(), 102: SharedParameterElement(), 103: object(), 104: ParameterElement()}
-        doc = types.SimpleNamespace(IsFamilyDocument=False, GetElement=lambda value: definitions.get(value.Value),
-                                    ParameterBindings=types.SimpleNamespace(Contains=lambda definition: definition is definitions[101]))
+        ns['DB'] = types.SimpleNamespace(BuiltInParameter=types.SimpleNamespace(INVALID=-1))
         def param(pid, builtin=None):
             definition = types.SimpleNamespace()
             if builtin is not None:
@@ -487,52 +479,67 @@ class InspectorTests(unittest.TestCase):
             return types.SimpleNamespace(Id=types.SimpleNamespace(Value=pid), Definition=definition)
         origin = ns['parameter_origin']
         try:
-            self.assertEqual(origin(param(103), doc, True), 'shared')
-            self.assertEqual(origin(param(-100, -100), doc, False), 'system')
-            self.assertEqual(origin(param(-100), doc, False), 'system')
-            self.assertEqual(origin(param(-1, -1), doc, False), 'other')
-            self.assertEqual(origin(param(-100, -1), doc, False), 'other')
-            self.assertEqual(origin(param(101, -1), doc, False), 'project')
-            self.assertEqual(origin(param(102, -1), doc, False), 'shared')
-            self.assertEqual(origin(param(103, -1), doc, False), 'other')
-            self.assertEqual(origin(param(104, -1), doc, False), 'other')
-            self.assertEqual(origin(param(101, -1), doc, None), 'other')
-            doc.IsFamilyDocument = True
-            self.assertEqual(origin(param(101, -1), doc, False), 'other')
+            self.assertEqual(origin(param(103), None, True), 'shared')
+            self.assertEqual(origin(param(-100, -100), None, False), 'system')
+            self.assertEqual(origin(param(-100), None, False), 'system')
+            self.assertEqual(origin(param(-1, -1), None, False), 'other')
+            self.assertEqual(origin(param(-100, -1), None, False), 'other')
+            self.assertEqual(origin(param(101, -1), None, None), 'other')
         finally:
             ns['DB'] = old_db
 
     def test_family_origin_requires_explicit_metadata_and_is_family_scoped(self):
         def eid(value):
             return types.SimpleNamespace(Value=value)
+        class InternalDefinition:
+            def __init__(self, pid, name='Family dimension', builtin=-1):
+                self.Id, self.Name, self.BuiltInParameter = eid(pid), name, builtin
         class ParameterElement:
+            def __init__(self, pid, name='Family dimension'):
+                self.Id = eid(pid)
+                self.definition = InternalDefinition(pid, name)
             def GetDefinition(self):
-                return self
-        class SharedParameterElement(ParameterElement):
-            pass
+                return self.definition
+        class SharedParameterElement(ParameterElement): pass
+        class GlobalParameter(ParameterElement): pass
+        class UnknownParameter(ParameterElement): pass
         class FamilySymbol:
             def __init__(self, value):
                 self.Family = types.SimpleNamespace(Id=eid(value))
         class FamilyInstance:
             def __init__(self, value):
                 self.Symbol = FamilySymbol(value)
+        class Iterator:
+            def __init__(self, definitions): self.definitions = iter(definitions)
+            def Reset(self): pass
+            def MoveNext(self):
+                self.Key = next(self.definitions, None)
+                return self.Key is not None
+            def Dispose(self): pass
         old_db = ns.get('DB')
         ns['DB'] = types.SimpleNamespace(BuiltInParameter=types.SimpleNamespace(INVALID=-1),
-                                        ParameterElement=ParameterElement, SharedParameterElement=SharedParameterElement,
+                                        InternalDefinition=InternalDefinition, ParameterElement=ParameterElement,
+                                        GlobalParameter=GlobalParameter, SharedParameterElement=SharedParameterElement,
                                         FamilySymbol=FamilySymbol, FamilyInstance=FamilyInstance)
         def param(pid, name='Family dimension', builtin=-1):
-            return types.SimpleNamespace(Id=eid(pid), Definition=types.SimpleNamespace(Name=name, BuiltInParameter=builtin))
+            return types.SimpleNamespace(Id=eid(pid), Definition=InternalDefinition(pid, name, builtin))
         origin = ns['parameter_origin']
         local = param(201)
-        family_parameter = types.SimpleNamespace(Id=eid(201), Definition=local.Definition, IsShared=False)
+        local.IsShared = False
         mgr = mock.Mock()
-        mgr.GetParameters.return_value = [family_parameter]
+        mgr.GetParameters.return_value = [local]
         family_doc = types.SimpleNamespace(IsFamilyDocument=True, FamilyManager=mgr)
-        cache = {}
-        definitions = {301: ParameterElement(), 302: SharedParameterElement(), 303: ParameterElement(), 304: object()}
+        live_name = '#\u0414\u0438\u0430\u043c\u0435\u0442\u0440 \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f DN15'
+        definitions = {301: ParameterElement(301), 302: SharedParameterElement(302),
+                       303: ParameterElement(303, live_name), 304: object(), 305: GlobalParameter(305),
+                       306: ParameterElement(306), 307: ParameterElement(307), 308: UnknownParameter(308),
+                       309: ParameterElement(309)}
+        bindings = types.SimpleNamespace(Contains=lambda definition: definition is definitions[301].definition,
+                    ForwardIterator=mock.Mock(side_effect=lambda: Iterator([InternalDefinition(306), InternalDefinition(309, 'conflict')])))
         project = types.SimpleNamespace(IsFamilyDocument=False, GetElement=lambda value: definitions.get(value.Value),
-                                        ParameterBindings=types.SimpleNamespace(Contains=lambda definition: definition is definitions[301]))
+                                        ParameterBindings=bindings)
         try:
+            cache = {}
             self.assertEqual(origin(local, family_doc, False, cache), 'family')
             self.assertEqual(origin(param(201, 'Different definition'), family_doc, False, cache), 'other')
             mgr.GetParameters.assert_called_once()
@@ -544,14 +551,28 @@ class InspectorTests(unittest.TestCase):
             self.assertEqual(origin(param(401), project, False, cache, owner=object()), 'other')
             self.assertEqual(origin(param(301), project, False, cache, owner=FamilyInstance(5)), 'project')
             self.assertEqual(origin(param(302), project, False, cache, owner=FamilyInstance(5)), 'shared')
-            self.assertEqual(origin(param(303), project, False, cache, owner=FamilyInstance(5)), 'other')
+            self.assertEqual(origin(param(303, live_name), project, False, cache, owner=FamilyInstance(5)), 'family')
+            self.assertEqual(origin(param(303, live_name), project, False, cache, owner=FamilySymbol(5)), 'family')
+            self.assertEqual(origin(param(303, live_name), project, False, cache, owner=object()), 'other')
+            self.assertEqual(origin(param(303, 'mismatch'), project, False, cache, owner=FamilyInstance(5)), 'other')
             self.assertEqual(origin(param(304), project, False, cache, owner=FamilyInstance(5)), 'other')
+            self.assertEqual(origin(param(305), project, False, cache, owner=FamilyInstance(5)), 'other')
+            self.assertEqual(origin(param(306), project, False, cache, owner=FamilyInstance(5)), 'project')
+            self.assertEqual(origin(param(307), project, False, cache, owner=object()), 'other')
+            self.assertEqual(origin(param(308), project, False, cache, owner=FamilyInstance(5)), 'other')
+            self.assertEqual(origin(param(309), project, False, cache, owner=FamilyInstance(5)), 'other')
             self.assertEqual(origin(param(-1), project, False, cache, owner=FamilyInstance(5)), 'other')
             self.assertEqual(origin(param(402), project, None, cache, owner=FamilyInstance(5)), 'other')
-            project.ParameterBindings.Contains = lambda definition: True
-            self.assertEqual(origin(param(401), project, False, cache, owner=FamilyInstance(6)), 'other')
-            project.ParameterBindings.Contains = mock.Mock(side_effect=RuntimeError('unknown binding'))
-            self.assertEqual(origin(param(403), project, False, cache, owner=FamilySymbol(5)), 'other')
+            bindings.ForwardIterator.assert_called_once()
+            # Noncanonical definition wrapper itself may confirm the binding.
+            actual = param(303, live_name)
+            bindings.Contains = lambda definition: definition is actual.Definition
+            self.assertEqual(origin(actual, project, False, {}, owner=FamilyInstance(5)), 'project')
+            bindings.Contains = mock.Mock(side_effect=RuntimeError('unknown binding'))
+            self.assertEqual(origin(param(403), project, False, {}, owner=FamilySymbol(5)), 'other')
+            bindings.Contains = lambda definition: False
+            bindings.ForwardIterator = mock.Mock(side_effect=RuntimeError('unknown map'))
+            self.assertEqual(origin(param(303, live_name), project, False, {}, owner=FamilySymbol(5)), 'other')
         finally:
             ns['DB'] = old_db
 

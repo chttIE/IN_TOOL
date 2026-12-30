@@ -82,6 +82,42 @@ def loaded_family_id(owner):
     return None
 
 
+def definition_key(definition):
+    """Internal definition identity, not a heuristic based on its name."""
+    if not isinstance(definition, DB.InternalDefinition):
+        return None
+    pid = id_value(definition.Id)
+    if pid <= 0 or definition.BuiltInParameter != DB.BuiltInParameter.INVALID:
+        return None
+    return (pid, definition.Name)
+
+
+def project_binding_keys(bindings, cache):
+    """Canonical project definition IDs; scan once per selection snapshot."""
+    key = 'project_binding_keys'
+    if cache is not None and key in cache:
+        return cache[key]
+    result = {}
+    try:
+        iterator = bindings.ForwardIterator()
+        try:
+            iterator.Reset()
+            while iterator.MoveNext():
+                value = definition_key(iterator.Key)
+                if value is None or (value[0] in result and result[value[0]] != value):
+                    raise ValueError('Unknown project parameter definition')
+                result[value[0]] = value
+        finally:
+            iterator.Dispose()
+    except Exception:
+        # Fail closed without rescanning a faulty map for every parameter.
+        result = None
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+
 def parameter_origin(param, doc, shared, cache=None, owner=None, owner_family=None, owner_checked=False):
     """Classify only origins that the API confirms, not parameter names."""
     if shared is True:
@@ -127,18 +163,41 @@ def parameter_origin(param, doc, shared, cache=None, owner=None, owner_family=No
                 if isinstance(definition, DB.SharedParameterElement):
                     # Confirmed by the definition even if IsShared was inconsistent.
                     origin = 'shared'
-                elif isinstance(definition, DB.ParameterElement):
-                    if doc.ParameterBindings.Contains(definition.GetDefinition()):
+                elif isinstance(definition, DB.GlobalParameter):
+                    pass
+                else:
+                    parameter_def = param.Definition
+                    canonical = None
+                    parameter_key = definition_key(parameter_def)
+                    if parameter_key is None or parameter_key[0] != pid:
+                        return 'other'
+                    if type(definition) is DB.ParameterElement:
+                        canonical = definition.GetDefinition()
+                        if id_value(definition.Id) != pid or definition_key(canonical) != parameter_key:
+                            return 'other'
+                    elif definition is not None:
+                        return 'other'
+                    bindings = doc.ParameterBindings
+                    # Check both API definition wrappers. The canonical iterator also
+                    # catches bindings when Contains sees a different wrapper.
+                    bound = bindings.Contains(parameter_def)
+                    if canonical is not None:
+                        bound = bindings.Contains(canonical) or bound
+                    if not bound:
+                        keys = project_binding_keys(bindings, cache)
+                        if keys is None:
+                            return 'other'
+                        bound = keys.get(pid) == parameter_key
+                        if not bound and pid in keys:
+                            return 'other'  # inconsistent definition identity
+                    if bound:
                         origin = 'project'
-                    # An unbound ParameterElement remains ambiguous, not a family guess.
-                elif (definition is None and family_id is not None and user_defined and
-                      not doc.ParameterBindings.Contains(param.Definition)):
-                    # A valid, non-built-in, non-shared parameter on a loaded family
-                    # has no document-level ParameterElement or project binding.
-                    # Keep the cache scoped to this family; no EditFamily is necessary.
-                    if cache is not None and family_key is not None:
-                        cache[family_key] = 'family'
-                    return 'family'
+                    elif family_id is not None and user_defined:
+                        # Loaded family definitions can also be backed by an unbound
+                        # ParameterElement. No EditFamily or model write is needed.
+                        if cache is not None and family_key is not None:
+                            cache[family_key] = 'family'
+                        return 'family'
         except Exception:
             pass
     if pid != -1 and cache is not None and origin != 'other':

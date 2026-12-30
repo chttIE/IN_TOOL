@@ -83,7 +83,12 @@ print('IronPython .NET Bitmap PNG and fallback checks passed')
 class ElementId(object):
     def __init__(self, value):
         self.IntegerValue = value
+class InternalDefinition(object):
+    pass
 class ParameterElement(object):
+    def GetDefinition(self):
+        return self.Definition
+class GlobalParameter(ParameterElement):
     pass
 class SharedParameterElement(ParameterElement):
     pass
@@ -95,6 +100,8 @@ class BuiltInParameter(object):
     INVALID = -1
 class Db(object):
     pass
+Db.InternalDefinition = InternalDefinition
+Db.GlobalParameter = GlobalParameter
 Db.ParameterElement = ParameterElement
 Db.SharedParameterElement = SharedParameterElement
 Db.FamilySymbol = FamilySymbol
@@ -103,7 +110,8 @@ Db.BuiltInParameter = BuiltInParameter
 namespace['DB'] = Db
 param = Object()
 param.Id = ElementId(101)
-param.Definition = Object()
+param.Definition = InternalDefinition()
+param.Definition.Id = param.Id
 param.Definition.Name = u'Параметр семейства QA'
 param.Definition.BuiltInParameter = BuiltInParameter.INVALID
 param.IsShared = False
@@ -122,9 +130,20 @@ project.IsFamilyDocument = False
 project.GetElement = lambda unused: None
 project.ParameterBindings = Object()
 project.ParameterBindings.Contains = lambda unused: False
+class EmptyIterator(object):
+    def Reset(self): pass
+    def MoveNext(self): return False
+    def Dispose(self): pass
+project.ParameterBindings.ForwardIterator = EmptyIterator
 assert namespace['parameter_origin'](param, project, False, {}, owner=owner) == 'family'
 assert namespace['parameter_origin'](param, project, False, {}, owner=Object()) == 'other'
-print('IronPython conservative family-parameter origin checks passed')
+backing = ParameterElement()
+backing.Id, backing.Definition = param.Id, param.Definition
+project.GetElement = lambda unused: backing
+assert namespace['parameter_origin'](param, project, False, {}, owner=owner) == 'family'
+project.ParameterBindings.Contains = lambda definition: definition is backing.Definition
+assert namespace['parameter_origin'](param, project, False, {}, owner=owner) == 'project'
+print('IronPython loaded family-parameter origin checks passed')
 
 # The production helper constructs an actual .NET generic list (Revit uses
 # ElementId; Int32 stands in for it here without loading/modifying a model).
