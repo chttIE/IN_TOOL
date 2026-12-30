@@ -17,6 +17,7 @@ ns = {'envvars': types.SimpleNamespace(get_pyrevit_env_var=registry.get, set_pyr
       'REGISTRY_KEY': 'inspector', 'UI': types.SimpleNamespace(IExternalEventHandler=object),
       'report': report, 'time': types.SimpleNamespace(time=lambda: 1), 'json': __import__('json')}
 exec(compile(source, str(PATH / 'script.py'), 'exec'), ns)
+REAL_SELECTION = ns['selection']
 
 
 class InspectorTests(unittest.TestCase):
@@ -84,6 +85,7 @@ class InspectorTests(unittest.TestCase):
         c.preview_doc = None
         c.preview_queue = []
         c.pending_preview = False
+        c.init_selection_bridge()
         c.config = mock.Mock()
         ns['script'] = types.SimpleNamespace(save_config=mock.Mock())
         c.event, c.output = mock.Mock(), mock.Mock()
@@ -195,6 +197,132 @@ class InspectorTests(unittest.TestCase):
         c.close()
         self.assertIsNone(c.attempted_signature)
         self.assertIsNone(c.state.snapshot)
+
+    def native_fixture(self):
+        c = self.controller()
+        class Id:
+            def __init__(self, value):
+                self.Value = value
+        def element(value, unique=None):
+            return types.SimpleNamespace(Id=Id(value), UniqueId=unique or 'unique-' + str(value), IsValidObject=True)
+        elements = {1: element(1), 2: element(2), 3: element(3)}
+        doc = types.SimpleNamespace(GetElement=lambda value: elements.get(value.Value))
+        current = [1, 2]
+        uidoc = types.SimpleNamespace(Document=doc, ActiveView=types.SimpleNamespace(Id=Id(50)),
+                                      Selection=types.SimpleNamespace(GetElementIds=lambda: [Id(value) for value in current]))
+        app = types.SimpleNamespace(ActiveUIDocument=uidoc)
+        old = {key: ns.get(key) for key in ('selection', 'collect', 'set_native_selection', 'DB')}
+        self.addCleanup(lambda: ns.update(old))
+        ns['selection'] = REAL_SELECTION
+        ns['DB'] = types.SimpleNamespace(ElementId=Id)
+        ns['collect'] = lambda document, ids: {'selectedIds': [str(value.Value) for value in ids],
+                                               'rootIds': [str(value.Value) for value in ids],
+                                               'elements': [{'id': str(value.Value), '_uniqueId': elements[value.Value].UniqueId} for value in ids]}
+        native = mock.Mock(side_effect=lambda target, eid: current.__setitem__(slice(None), [eid.Value]))
+        ns['set_native_selection'] = native
+        c.uiapp = app
+        c.update(app)
+        return c, app, uidoc, current, elements, element, native, Id
+
+    def native_message(self, c, payload):
+        c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: __import__('json').dumps(payload)))
+
+    def test_native_selection_wire_validation_and_exact_self_suppression(self):
+        c, app, uidoc, current, _, _, native, _ = self.native_fixture()
+        token = c.snapshot_token
+        original = c.state.snapshot
+        self.assertEqual(original[1:], ((1, 2), 50))
+        self.assertEqual(c.snapshot_targets, {'1':'unique-1', '2':'unique-2'})
+        self.assertNotIn('unique-1', c.output.inject_script.call_args[0][0])
+        self.assertEqual(ns['selection_id']('9007199254740993'), '9007199254740993')
+        for bad in (None, '', '0', '-1', '+2', '02', '١', '9223372036854775808', 2, '9' * 100):
+            self.assertIsNone(ns['selection_id'](bad))
+        for payload in ({'action':'select_element','snapshotToken':token,'id':2},
+                        {'action':'select_element','snapshotToken':'old','id':'2'},
+                        {'action':'select_element','snapshotToken':token,'id':'3'},
+                        {'action':'select_element','snapshotToken':token,'id':'02'},
+                        {'action':'select_element','snapshotToken':token,'id':'2','extra':1}):
+            self.native_message(c, payload)
+        c.event.Raise.assert_not_called()
+        c.auto_refresh = True
+        self.native_message(c, {'action':'select_element','snapshotToken':token,'id':'2'})
+        native.assert_not_called()  # message callback did not access native selection
+        c.event.Raise.assert_called_once()
+        c.handler.Execute(app)
+        native.assert_called_once()
+        self.assertEqual(current, [2])
+        self.assertEqual(c.state.snapshot, original)
+        self.assertEqual(c.snapshot_token, token)
+        self.assertEqual(c.own_selection_signature[1:], ((2,), 50))
+        c.last_check = 0
+        c.idling(None, None)
+        self.assertEqual(c.event.Raise.call_count, 1)
+        self.native_message(c, {'action':'auto_refresh','enabled':False})
+        self.native_message(c, {'action':'auto_refresh','enabled':True})
+        c.last_check = 0
+        c.idling(None, None)
+        self.assertEqual(c.event.Raise.call_count, 1)
+        current[:] = [3]  # manual Revit selection resumes normal auto-refresh
+        c.last_check = 0
+        c.idling(None, None)
+        self.assertEqual(c.event.Raise.call_count, 2)
+        self.assertIsNone(c.own_selection_signature)
+        c.handler.Execute(app)
+        self.assertEqual(c.state.snapshot[1:], ((3,), 50))
+        self.assertNotEqual(c.snapshot_token, token)
+        self.native_message(c, {'action':'select_element','snapshotToken':token,'id':'2'})
+        self.assertEqual(c.event.Raise.call_count, 2)
+
+    def test_native_selection_rechecks_view_document_and_unique_id(self):
+        c, app, uidoc, current, elements, element, native, Id = self.native_fixture()
+        token = c.snapshot_token
+        def queue():
+            self.native_message(c, {'action':'select_element','snapshotToken':token,'id':'2'})
+            self.assertTrue(c.pending)
+        queue()
+        uidoc.ActiveView.Id = Id(51)
+        c.handler.Execute(app)
+        native.assert_not_called()
+        uidoc.ActiveView.Id = Id(50)
+        original_doc = uidoc.Document
+        queue()
+        uidoc.Document = types.SimpleNamespace(GetElement=original_doc.GetElement)
+        # Document identity in Revit is reference identity; give the test a distinct field.
+        uidoc.Document.marker = 'other document'
+        c.handler.Execute(app)
+        native.assert_not_called()
+        uidoc.Document = original_doc
+        queue()
+        elements[2] = element(2, unique='replacement')
+        c.handler.Execute(app)
+        native.assert_not_called()
+        elements[2] = element(2)
+        queue()
+        elements[2].IsValidObject = False
+        c.handler.Execute(app)
+        native.assert_not_called()
+        self.assertEqual(current, [1, 2])
+
+    def test_native_selection_manual_snapshot_and_pending_preview(self):
+        c, app, uidoc, current, _, _, native, _ = self.native_fixture()
+        token = c.snapshot_token
+        current[:] = [3]
+        c.auto_refresh = True
+        self.native_message(c, {'action':'select_element','snapshotToken':token,'id':'1'})
+        c.handler.Execute(app)
+        native.assert_not_called()  # stale auto-refresh list cannot overwrite a manual selection
+        c.auto_refresh = False
+        c.pending = c.pending_preview = True
+        self.native_message(c, {'action':'select_element','snapshotToken':token,'id':'1'})
+        self.assertFalse(c.pending_preview)
+        c.handler.Execute(app)
+        native.assert_called_once()
+        self.assertEqual(current, [1])
+        self.assertEqual(c.state.snapshot[1:], ((1, 2), 50))
+        c.request()
+        c.handler.Execute(app)
+        self.assertEqual(c.state.snapshot[1:], ((1,), 50))
+        self.assertIsNone(c.own_selection_signature)
 
     def test_error_survives_idling(self):
         c = self.controller()

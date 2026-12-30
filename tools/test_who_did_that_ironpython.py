@@ -39,6 +39,7 @@ c.preview_cache = OrderedDict()
 c.preview_doc = None
 c.preview_queue = []
 c.pending_preview = False
+c.init_selection_bridge()
 c.uiapp = object()
 c.javascript = report.template(os.path.join(path, 'inspector.html'))[2]
 model_text = System.String.Concat('Дверь · ', 'café')
@@ -124,3 +125,22 @@ project.ParameterBindings.Contains = lambda unused: False
 assert namespace['parameter_origin'](param, project, False, {}, owner=owner) == 'family'
 assert namespace['parameter_origin'](param, project, False, {}, owner=Object()) == 'other'
 print('IronPython conservative family-parameter origin checks passed')
+
+# The production helper constructs an actual .NET generic list (Revit uses
+# ElementId; Int32 stands in for it here without loading/modifying a model).
+from System import Int32
+original_db = namespace.get('DB')
+class NativeDb(object):
+    ElementId = Int32
+namespace['DB'] = NativeDb
+selection_target = Object()
+received = []
+selection_target.SetElementIds = lambda ids: received.append(ids)
+uidoc = Object()
+uidoc.Selection = selection_target
+namespace['set_native_selection'](uidoc, Int32(42))
+assert received[0].Count == 1 and received[0][0] == 42
+assert namespace['selection_id'](u'9007199254740993') == u'9007199254740993'
+assert namespace['selection_id'](u'٠١') is None
+namespace['DB'] = original_db
+print('IronPython .NET native selection list and exact IDs passed')

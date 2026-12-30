@@ -69,7 +69,7 @@ class Node {
 markupIds.forEach(id=>nodes[id]=new Node('div'));
 nodes.instances.checked=true;['Shared','System','Project','Family','Other'].forEach(key=>nodes['filter'+key].checked=true);nodes.elementSearch.value='';nodes.propertySearch.value='';
 const dom={createElement:tag=>new Node(tag),getElementById:id=>nodes[id],querySelectorAll:selector=>selector.includes('img')?[]:nodes.items.children};
-const fixture={documentKey:'doc',elements:[1,2,3].map(id=>({id:String(id),name:'E'+id,auth:{},instance:[],type:[]}))};
+const fixture={documentKey:'doc',snapshotToken:'initial',elements:[1,2,3].map(id=>({id:String(id),name:'E'+id,selectableInRevit:true,auth:{},instance:[],type:[]}))};
 const script=html.slice(html.indexOf('<script>')+8,html.indexOf('</script>')).replace('__DATA__',JSON.stringify(fixture));
 const ctx={document:dom,window:{chrome:{webview:{postMessage:value=>messages.push(value)}},setTimeout:cb=>{cb();return 0;},clearTimeout(){}}};
 vm.runInNewContext(script,ctx);
@@ -78,6 +78,9 @@ assert(html.includes('title="Выбрать видимые" aria-label="Выбр
 assert(html.includes('title="Снять выбор" aria-label="Снять выбор"'));
 assert(html.includes('background:#fff0dd'));
 const click=(i,options={})=>nodes.items.children[i].handlers.click(options);
+assert.equal(nodes.count.textContent,'1 / 3');assert.equal(nodes.items.children[0].attributes['aria-selected'],'true');
+const stableRow=nodes.items.children[1];click(1);assert.equal(nodes.items.children[1],stableRow);stableRow.handlers.dblclick({});assert.deepStrictEqual(JSON.parse(messages.pop()),{action:'select_element',snapshotToken:'initial',id:'2'});
+ctx.window.inspectorReply({data:{...fixture,snapshotToken:'same'}});assert.equal(nodes.items.children[1].attributes['aria-selected'],'true');assert.equal(nodes.count.textContent,'1 / 3');
 click(0); assert.equal(nodes.count.textContent,'1 / 3');
 click(2,{ctrlKey:true}); assert.equal(nodes.count.textContent,'2 / 3');
 click(0,{shiftKey:true}); assert.equal(nodes.count.textContent,'3 / 3');
@@ -111,7 +114,7 @@ const groupedFixture={documentKey:'doc2',rootIds:['a','b','c'],selectedIds:['a',
 ]};
 ctx.window.inspectorReply({data:groupedFixture});
 assert.equal(nodes.items.children.length,3);
-assert.equal(nodes.count.textContent,'3 / 4');
+assert.equal(nodes.count.textContent,'1 / 4');
 assert.equal(nodes.items.children[0].attributes['aria-expanded'],'false');
 nodes.items.children[0].children[0].onclick({stopPropagation(){}});
 assert.equal(nodes.items.children.length,4);
@@ -146,8 +149,12 @@ assert.equal(nodes.count.textContent,'1 / 4');nodes.clearElementSearch.onclick()
 assert.equal(active,nodes.elementSearch);
 const selectedChild={...groupedFixture,documentKey:'doc3',selectedIds:['a','n']};
 nodes.instances.checked=true;nodes.instances.onchange();ctx.window.inspectorReply({data:selectedChild});
-assert.equal(nodes.items.children.length,4,'explicitly selected nested child expands ancestor');
-assert.equal(nodes.count.textContent,'2 / 4');
+assert.equal(nodes.items.children.length,3,'initial snapshot selects root only and keeps nested branch collapsed');
+assert.equal(nodes.count.textContent,'1 / 4');
+nodes.instances.checked=false;nodes.instances.onchange();ctx.window.inspectorReply({data:{...groupedFixture,documentKey:'doc4'}});
+assert.equal(nodes.count.textContent,'1 / 4','grouped first type selects one concrete instance');
+assert.equal(nodes.items.children[0].attributes['aria-selected'],'false');const noGroupMessage=messages.length;nodes.items.children[1].handlers.dblclick({});assert.equal(messages.length,noGroupMessage);
+nodes.instances.checked=true;nodes.instances.onchange();assert.equal(nodes.items.children[0].attributes['aria-selected'],'true');
 // Readonly is any available readonly instance, origins OR, then value/name AND.
 const variantsRows=aggregate([{instance:[{...row('shared','Размер','20','DN20'),readonly:true,origin:'shared'},{...row('system','Длина','10','10'),origin:'system'}]},
  {instance:[{...row('shared','Размер','40','DN40'),readonly:false,origin:'shared'},{...row('project','Код','x','QA'),origin:'project'}]}],'instance');

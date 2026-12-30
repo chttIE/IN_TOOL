@@ -21,10 +21,31 @@ def id_value(element_id):
 def selection(uiapp):
     uidoc = uiapp.ActiveUIDocument
     if not uidoc:
-        return None, [], (None, ())
+        return None, [], (None, (), None)
     doc = uidoc.Document
     ids = list(uidoc.Selection.GetElementIds())
-    return doc, ids, (doc, tuple(sorted(id_value(x) for x in ids)))
+    try:
+        view = uidoc.ActiveView
+        view_key = id_value(view.Id) if view is not None else None
+    except Exception:
+        view_key = None
+    return doc, ids, (doc, tuple(sorted(id_value(x) for x in ids)), view_key)
+
+
+def selection_id(value):
+    if not isinstance(value, (report.text_type, str)) or not 1 <= len(value) <= 19:
+        return None
+    if value[0] == '0' or any(char not in '0123456789' for char in value):
+        return None
+    number = int(value)
+    return value if 0 < number <= 9223372036854775807 else None
+
+
+def set_native_selection(uidoc, element_id):
+    from System.Collections.Generic import List
+    ids = List[DB.ElementId]()
+    ids.Add(element_id)
+    uidoc.Selection.SetElementIds(ids)
 
 
 def family_parameter_keys(doc, cache):
@@ -301,6 +322,11 @@ def collect(doc, ids):
             if not element:
                 raise ValueError('Элемент больше не доступен.')
             try:
+                unique_id = element.UniqueId
+                item['_uniqueId'] = report.text_type(unique_id) if unique_id else ''
+            except Exception:
+                pass
+            try:
                 item['name'] = element.Name or 'Элемент'
             except Exception:
                 pass
@@ -426,8 +452,12 @@ class Handler(UI.IExternalEventHandler):
         if not c.active:
             c.cleanup()
             return
-        auto_only, previews_only = c.pending_auto, c.pending_preview
+        auto_only, previews_only, selected = c.pending_auto, c.pending_preview, c.pending_select
         c.pending = c.pending_auto = c.pending_preview = False
+        c.pending_select = None
+        if selected is not None:
+            c.execute_selection(uiapp, selected)
+            return
         if previews_only:
             c.load_previews(uiapp)
             return
@@ -443,7 +473,7 @@ class Handler(UI.IExternalEventHandler):
 
 
 class Controller(object):
-    host_kind = 'pyrevit-output-v5'
+    host_kind = 'pyrevit-output-v6'
 
     def __init__(self, uiapp):
         self.uiapp, self.active, self.pending = uiapp, True, False
@@ -459,6 +489,7 @@ class Controller(object):
         self.preview_doc = None
         self.preview_queue = []
         self.pending_preview = False
+        self.init_selection_bridge()
         self.handler = self.event = self.window = self.output = self.browser = None
         self.message_handler, self.closed_handler = self.on_message, self.closed
         self.idling_handler = self.idling
@@ -491,6 +522,92 @@ class Controller(object):
                 pass
             raise
 
+    def init_selection_bridge(self):
+        self.snapshot_serial = 0
+        self.snapshot_token = ''
+        self.snapshot_document_key = ''
+        self.snapshot_targets = {}
+        self.pending_select = None
+        self.own_selection_signature = None
+        self.selection_notice_until = 0
+
+    def snapshot_current(self, signature):
+        return (not self.state.stale(signature) or
+                self.own_selection_signature is not None and self.own_selection_signature == signature)
+
+    def notify_selection(self, text, error=False):
+        self.selection_notice_until = time.time() + 2.5
+        self.send({'status': text, 'error': error})
+
+    def valid_selection_request(self, token, element_id):
+        return (isinstance(token, (report.text_type, str)) and token == self.snapshot_token and
+                bool(self.snapshot_token) and selection_id(element_id) is not None and
+                element_id in self.snapshot_targets)
+
+    def request_selection(self, token, element_id):
+        # WebMessageReceived is deliberately API-free. Only authorize the last
+        # emitted snapshot and queue an ExternalEvent; verify again at execution.
+        if not self.active or not self.valid_selection_request(token, element_id):
+            return
+        if self.pending:
+            if self.pending_preview or self.pending_select is not None:
+                self.pending_preview = self.pending_auto = False
+                self.pending_select = (token, element_id)
+            else:
+                self.notify_selection('Дождитесь обновления списка и повторите двойной щелчок.', True)
+            return
+        try:
+            if str(self.event.Raise()) in ('Accepted', 'Pending'):
+                self.pending = True
+                self.pending_select = (token, element_id)
+                self.pending_auto = self.pending_preview = False
+            else:
+                self.notify_selection('Не удалось запросить выделение в Revit.', True)
+        except Exception:
+            self.notify_selection('Не удалось запросить выделение в Revit.', True)
+
+    def execute_selection(self, uiapp, request):
+        token, key = request
+        if not self.valid_selection_request(token, key):
+            self.notify_selection('Список изменился. Повторите выбор после обновления.', True)
+            return
+        try:
+            doc, _, signature = selection(uiapp)
+            source = self.state.snapshot
+            # View identity is part of the actual snapshot. Never select in a
+            # different document/view even if its integer IDs happen to match.
+            if (not doc or source is None or len(source) != 3 or len(signature) != 3 or
+                    source[0] != doc or source[2] is None or source[2] != signature[2]):
+                self.notify_selection('Документ или вид изменился. Обновите список.', True)
+                return
+            if self.auto_refresh and not self.snapshot_current(signature):
+                self.notify_selection('Выделение изменилось. Дождитесь обновления списка.', True)
+                return
+            eid = DB.ElementId(int(key))
+            element = doc.GetElement(eid)
+            if (element is None or not element.IsValidObject or id_value(element.Id) != int(key) or
+                    report.text_type(element.UniqueId) != self.snapshot_targets[key]):
+                self.notify_selection('Элемент больше не доступен. Обновите список.', True)
+                return
+            uidoc = uiapp.ActiveUIDocument
+            if uidoc is None or uidoc.Document != doc:
+                self.notify_selection('Активный документ изменился. Обновите список.', True)
+                return
+            set_native_selection(uidoc, eid)
+            expected = (doc, (int(key),), signature[2])
+            actual = selection(uiapp)[2]
+            if actual != expected:
+                self.own_selection_signature = None
+                self.notify_selection('Revit не подтвердил выделение элемента в текущем виде.', True)
+                return
+            # Keep the original inspector snapshot. Idling suppresses exactly
+            # this self-generated signature, not later manual selection changes.
+            self.own_selection_signature = actual
+            self.force_auto = False
+            self.notify_selection('Элемент выделен в Revit.')
+        except Exception:
+            self.notify_selection('Не удалось выделить элемент в текущем виде Revit.', True)
+
     def send(self, payload):
         if not self.active or not self.bootstrapped:
             return
@@ -516,7 +633,8 @@ class Controller(object):
         self.force_auto = False
         snapshot = collect(doc, ids)
         # Cache belongs to one active document; no cross-document ID reuse.
-        if self.preview_doc != doc:
+        new_document = self.preview_doc != doc
+        if new_document:
             self.preview_doc = doc
             self.preview_cache.clear()
         keys = []
@@ -530,11 +648,27 @@ class Controller(object):
         self.preview_queue = [key for key in keys if key not in self.preview_cache]
         if not self.active:
             return
+        self.snapshot_serial += 1
+        self.snapshot_token = str(self.snapshot_serial)
+        if new_document or not self.snapshot_document_key:
+            self.snapshot_document_key = 'document:' + self.snapshot_token if doc else ''
+        snapshot['documentKey'] = self.snapshot_document_key
+        snapshot['snapshotToken'] = self.snapshot_token
+        self.snapshot_targets = {}
+        for item in snapshot.get('elements', []):
+            key = selection_id(item.get('id'))
+            unique = item.pop('_uniqueId', '')
+            ready = bool(key is not None and isinstance(unique, (report.text_type, str)) and 0 < len(unique) <= 256)
+            item['selectableInRevit'] = ready
+            if ready:
+                self.snapshot_targets[key] = unique
+        self.own_selection_signature = None
+        self.selection_notice_until = 0
+        self.state.recorded(signature)
         if self.bootstrapped:
             self.send({'data': snapshot, 'status': ''})
         else:
             self.bootstrap(snapshot)
-        self.state.recorded(signature)
         self.failed = False
 
     def request(self, auto=False):
@@ -543,9 +677,11 @@ class Controller(object):
         if not auto:
             # Explicit refresh also refreshes thumbnails after family geometry edits.
             self.preview_cache.clear()
+            self.selection_notice_until = 0
         if self.pending:
             if self.pending_preview or not auto:
                 self.pending_preview = False
+                self.pending_select = None
                 self.pending_auto = auto
             return
         try:
@@ -554,6 +690,7 @@ class Controller(object):
                 self.pending = True
                 self.pending_auto = auto
                 self.pending_preview = False
+                self.pending_select = None
                 self.send({'status': 'Ожидание обновления…'})
             else:
                 self.show_error('Не удалось запросить обновление: {}'.format(result))
@@ -566,6 +703,7 @@ class Controller(object):
         try:
             if str(self.event.Raise()) in ('Accepted', 'Pending'):
                 self.pending = self.pending_preview = True
+                self.pending_select = None
                 self.pending_auto = False
             else:
                 self.preview_queue = []
@@ -576,7 +714,7 @@ class Controller(object):
     def load_previews(self, uiapp):
         try:
             doc, _, signature = selection(uiapp)
-            if not doc or self.preview_doc != doc or self.state.stale(signature):
+            if not doc or self.preview_doc != doc or not self.snapshot_current(signature):
                 self.preview_queue = []
                 return
             ready, started = {}, time.time()
@@ -606,9 +744,15 @@ class Controller(object):
         if not self.active:
             return
         try:
-            data = json.loads(args.TryGetWebMessageAsString())
+            raw = args.TryGetWebMessageAsString()
+            if not isinstance(raw, (report.text_type, str)) or len(raw) > 1024:
+                return
+            data = json.loads(raw)
             if isinstance(data, dict) and data == {'action': 'refresh'}:
                 self.request()
+            elif (isinstance(data, dict) and set(data) == set(('action', 'snapshotToken', 'id'))
+                  and data['action'] == 'select_element'):
+                self.request_selection(data['snapshotToken'], data['id'])
             elif (isinstance(data, dict) and set(data) == set(('action', 'enabled'))
                   and data['action'] == 'auto_refresh' and type(data['enabled']) is bool):
                 changed = self.auto_refresh != data['enabled']
@@ -635,7 +779,12 @@ class Controller(object):
         self.last_check = time.time()
         try:
             signature = selection(self.uiapp)[2]
-            stale = self.state.stale(signature)
+            if self.own_selection_signature is not None:
+                if signature == self.own_selection_signature:
+                    self.force_auto = False
+                else:
+                    self.own_selection_signature = None
+            stale = not self.snapshot_current(signature)
             if self.auto_refresh and (stale or self.force_auto):
                 if self.force_auto or signature != self.attempted_signature:
                     self.force_auto = False
@@ -644,7 +793,8 @@ class Controller(object):
                 return
             if self.failed:
                 return
-            self.send({'status': 'Выделение или документ изменились · нажмите «Обновить»' if stale else '', 'stale': stale})
+            if time.time() >= self.selection_notice_until:
+                self.send({'status': 'Выделение, вид или документ изменились · нажмите «Обновить»' if stale else '', 'stale': stale})
             if not stale:
                 self.request_previews()
         except Exception as exc:
@@ -660,6 +810,10 @@ class Controller(object):
         self.active = False
         self.attempted_signature = None
         self.state.snapshot = None
+        self.snapshot_targets = {}
+        self.snapshot_token = ''
+        self.own_selection_signature = None
+        self.pending_select = None
         if envvars.get_pyrevit_env_var(REGISTRY_KEY) is self:
             envvars.set_pyrevit_env_var(REGISTRY_KEY, None)
         try:
@@ -710,6 +864,7 @@ class Controller(object):
         self.preview_cache.clear()
         self.preview_doc = None
         self.pending_preview = False
+        self.init_selection_bridge()
 
 
 def main():
