@@ -27,7 +27,41 @@ def selection(uiapp):
     return doc, ids, (doc, tuple(sorted(id_value(x) for x in ids)))
 
 
-def parameter_origin(param, doc, shared, cache=None):
+def family_parameter_keys(doc, cache):
+    """The active family document can confirm local parameters by ID + definition."""
+    key = 'family_manager_parameters'
+    if cache is not None and key in cache:
+        return cache[key]
+    result = set()
+    try:
+        for parameter in doc.FamilyManager.GetParameters():
+            try:
+                pid = id_value(parameter.Id)
+                if (pid > 0 and not parameter.IsShared and
+                        parameter.Definition.BuiltInParameter == DB.BuiltInParameter.INVALID):
+                    result.add((pid, parameter.Definition.Name))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def loaded_family_id(owner):
+    try:
+        if isinstance(owner, DB.FamilyInstance):
+            owner = owner.Symbol
+        if isinstance(owner, DB.FamilySymbol):
+            value = id_value(owner.Family.Id)
+            return value if value > 0 else None
+    except Exception:
+        pass
+    return None
+
+
+def parameter_origin(param, doc, shared, cache=None, owner=None, owner_family=None, owner_checked=False):
     """Classify only origins that the API confirms, not parameter names."""
     if shared is True:
         return 'shared'
@@ -38,9 +72,11 @@ def parameter_origin(param, doc, shared, cache=None):
     if pid != -1 and cache is not None and pid in cache:
         return cache[pid]
     origin = 'other'
+    user_defined = False
     try:
         built_in = param.Definition.BuiltInParameter
-        if built_in is not None and built_in != DB.BuiltInParameter.INVALID:
+        user_defined = built_in == DB.BuiltInParameter.INVALID
+        if built_in is not None and not user_defined:
             origin = 'system'
     except Exception:
         # Built-in parameter identifiers are negative; -1 is InvalidElementId.
@@ -48,14 +84,40 @@ def parameter_origin(param, doc, shared, cache=None):
             origin = 'system'
     if origin == 'other' and pid > 0 and shared is False:
         try:
-            if not doc.IsFamilyDocument:
+            if doc.IsFamilyDocument:
+                if user_defined and (pid, param.Definition.Name) in family_parameter_keys(doc, cache):
+                    return 'family'
+            else:
+                if owner is None:
+                    try:
+                        owner = param.Element
+                    except Exception:
+                        pass
+                family_id = owner_family if owner_checked else loaded_family_id(owner)
+                family_key = None
+                if family_id is not None:
+                    try:
+                        family_key = ('loaded_family_parameter', family_id, pid, param.Definition.Name)
+                    except Exception:
+                        pass
+                if family_key is not None and cache is not None and family_key in cache:
+                    return cache[family_key]
                 definition = doc.GetElement(param.Id)
                 if isinstance(definition, DB.SharedParameterElement):
                     # Confirmed by the definition even if IsShared was inconsistent.
                     origin = 'shared'
-                elif (isinstance(definition, DB.ParameterElement) and
-                      doc.ParameterBindings.Contains(definition.GetDefinition())):
-                    origin = 'project'
+                elif isinstance(definition, DB.ParameterElement):
+                    if doc.ParameterBindings.Contains(definition.GetDefinition()):
+                        origin = 'project'
+                    # An unbound ParameterElement remains ambiguous, not a family guess.
+                elif (definition is None and family_id is not None and user_defined and
+                      not doc.ParameterBindings.Contains(param.Definition)):
+                    # A valid, non-built-in, non-shared parameter on a loaded family
+                    # has no document-level ParameterElement or project binding.
+                    # Keep the cache scoped to this family; no EditFamily is necessary.
+                    if cache is not None and family_key is not None:
+                        cache[family_key] = 'family'
+                    return 'family'
         except Exception:
             pass
     if pid != -1 and cache is not None and origin != 'other':
@@ -67,6 +129,7 @@ def parameters(element, doc, scope, source_cache=None):
     rows = []
     if not element:
         return rows
+    owner_family = loaded_family_id(element)
     for index, param in enumerate(element.Parameters):
         name = 'Параметр недоступен'
         key = scope + ':error:' + str(index)
@@ -79,7 +142,8 @@ def parameters(element, doc, scope, source_cache=None):
             shared = bool(param.IsShared)
         except Exception:
             pass
-        origin = parameter_origin(param, doc, shared, source_cache)
+        origin = parameter_origin(param, doc, shared, source_cache, owner=element,
+                                  owner_family=owner_family, owner_checked=True)
         try:
             name = param.Definition.Name
             try:

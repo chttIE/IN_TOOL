@@ -374,6 +374,59 @@ class InspectorTests(unittest.TestCase):
         finally:
             ns['DB'] = old_db
 
+    def test_family_origin_requires_explicit_metadata_and_is_family_scoped(self):
+        def eid(value):
+            return types.SimpleNamespace(Value=value)
+        class ParameterElement:
+            def GetDefinition(self):
+                return self
+        class SharedParameterElement(ParameterElement):
+            pass
+        class FamilySymbol:
+            def __init__(self, value):
+                self.Family = types.SimpleNamespace(Id=eid(value))
+        class FamilyInstance:
+            def __init__(self, value):
+                self.Symbol = FamilySymbol(value)
+        old_db = ns.get('DB')
+        ns['DB'] = types.SimpleNamespace(BuiltInParameter=types.SimpleNamespace(INVALID=-1),
+                                        ParameterElement=ParameterElement, SharedParameterElement=SharedParameterElement,
+                                        FamilySymbol=FamilySymbol, FamilyInstance=FamilyInstance)
+        def param(pid, name='Family dimension', builtin=-1):
+            return types.SimpleNamespace(Id=eid(pid), Definition=types.SimpleNamespace(Name=name, BuiltInParameter=builtin))
+        origin = ns['parameter_origin']
+        local = param(201)
+        family_parameter = types.SimpleNamespace(Id=eid(201), Definition=local.Definition, IsShared=False)
+        mgr = mock.Mock()
+        mgr.GetParameters.return_value = [family_parameter]
+        family_doc = types.SimpleNamespace(IsFamilyDocument=True, FamilyManager=mgr)
+        cache = {}
+        definitions = {301: ParameterElement(), 302: SharedParameterElement(), 303: ParameterElement(), 304: object()}
+        project = types.SimpleNamespace(IsFamilyDocument=False, GetElement=lambda value: definitions.get(value.Value),
+                                        ParameterBindings=types.SimpleNamespace(Contains=lambda definition: definition is definitions[301]))
+        try:
+            self.assertEqual(origin(local, family_doc, False, cache), 'family')
+            self.assertEqual(origin(param(201, 'Different definition'), family_doc, False, cache), 'other')
+            mgr.GetParameters.assert_called_once()
+            self.assertEqual(origin(param(201), family_doc, True, cache), 'shared')
+            self.assertEqual(origin(param(-100, builtin=-100), family_doc, False, cache), 'system')
+            cache = {}
+            self.assertEqual(origin(param(401), project, False, cache, owner=FamilyInstance(5)), 'family')
+            self.assertEqual(origin(param(401), project, False, cache, owner=FamilySymbol(5)), 'family')
+            self.assertEqual(origin(param(401), project, False, cache, owner=object()), 'other')
+            self.assertEqual(origin(param(301), project, False, cache, owner=FamilyInstance(5)), 'project')
+            self.assertEqual(origin(param(302), project, False, cache, owner=FamilyInstance(5)), 'shared')
+            self.assertEqual(origin(param(303), project, False, cache, owner=FamilyInstance(5)), 'other')
+            self.assertEqual(origin(param(304), project, False, cache, owner=FamilyInstance(5)), 'other')
+            self.assertEqual(origin(param(-1), project, False, cache, owner=FamilyInstance(5)), 'other')
+            self.assertEqual(origin(param(402), project, None, cache, owner=FamilyInstance(5)), 'other')
+            project.ParameterBindings.Contains = lambda definition: True
+            self.assertEqual(origin(param(401), project, False, cache, owner=FamilyInstance(6)), 'other')
+            project.ParameterBindings.Contains = mock.Mock(side_effect=RuntimeError('unknown binding'))
+            self.assertEqual(origin(param(403), project, False, cache, owner=FamilySymbol(5)), 'other')
+        finally:
+            ns['DB'] = old_db
+
     def test_preview_batches_cache_by_document_and_stop_on_stale_selection(self):
         c = self.controller()
         doc = types.SimpleNamespace(GetElement=lambda value: value)

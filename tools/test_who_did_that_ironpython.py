@@ -77,3 +77,50 @@ assert uri.startswith('data:image/png;base64,')
 assert list(Convert.FromBase64String(uri.split(',', 1)[1]))[:8] == [137, 80, 78, 71, 13, 10, 26, 10]
 assert namespace['preview_png'](object()) == ''
 print('IronPython .NET Bitmap PNG and fallback checks passed')
+
+# Family metadata classification under the deployed IronPython runtime.
+class ElementId(object):
+    def __init__(self, value):
+        self.IntegerValue = value
+class ParameterElement(object):
+    pass
+class SharedParameterElement(ParameterElement):
+    pass
+class FamilySymbol(object):
+    pass
+class FamilyInstance(object):
+    pass
+class BuiltInParameter(object):
+    INVALID = -1
+class Db(object):
+    pass
+Db.ParameterElement = ParameterElement
+Db.SharedParameterElement = SharedParameterElement
+Db.FamilySymbol = FamilySymbol
+Db.FamilyInstance = FamilyInstance
+Db.BuiltInParameter = BuiltInParameter
+namespace['DB'] = Db
+param = Object()
+param.Id = ElementId(101)
+param.Definition = Object()
+param.Definition.Name = u'Параметр семейства QA'
+param.Definition.BuiltInParameter = BuiltInParameter.INVALID
+param.IsShared = False
+manager = Object()
+manager.GetParameters = lambda: [param]
+doc = Object()
+doc.IsFamilyDocument = True
+doc.FamilyManager = manager
+assert namespace['parameter_origin'](param, doc, False, {}) == 'family'
+assert namespace['parameter_origin'](param, doc, True, {}) == 'shared'
+owner = FamilySymbol()
+owner.Family = Object()
+owner.Family.Id = ElementId(42)
+project = Object()
+project.IsFamilyDocument = False
+project.GetElement = lambda unused: None
+project.ParameterBindings = Object()
+project.ParameterBindings.Contains = lambda unused: False
+assert namespace['parameter_origin'](param, project, False, {}, owner=owner) == 'family'
+assert namespace['parameter_origin'](param, project, False, {}, owner=Object()) == 'other'
+print('IronPython conservative family-parameter origin checks passed')

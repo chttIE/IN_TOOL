@@ -53,7 +53,7 @@ assert.equal(documentMock.activeElement, summary);
 assert.equal(details.open, false, 'Escape must close even when focus moves back to summary');
 
 console.log('WhoDidThat aggregation and popup checks passed');
-const markupIds = ['items','count','content','authTab','propsTab','all','clear','refresh','auto','instances','status','elementSearch','clearElementSearch','elementMatches','propertySearch','clearPropertySearch','propertyMatches','propertyToolbar','filterReadonly','filterShared','filterSystem','filterProject','filterOther'];
+const markupIds = ['items','count','content','authTab','propsTab','all','clear','refresh','auto','instances','status','elementSearch','clearElementSearch','elementMatches','propertySearch','clearPropertySearch','propertyMatches','propertyToolbar','filterReadonly','filterShared','filterSystem','filterProject','filterFamily','filterOther','sortName'];
 const nodes = {};
 let active, messages=[];
 class Node {
@@ -67,13 +67,13 @@ class Node {
   focus(){active=this;}
 }
 markupIds.forEach(id=>nodes[id]=new Node('div'));
-nodes.instances.checked=true;['Shared','System','Project','Other'].forEach(key=>nodes['filter'+key].checked=true);nodes.elementSearch.value='';nodes.propertySearch.value='';
+nodes.instances.checked=true;['Shared','System','Project','Family','Other'].forEach(key=>nodes['filter'+key].checked=true);nodes.elementSearch.value='';nodes.propertySearch.value='';
 const dom={createElement:tag=>new Node(tag),getElementById:id=>nodes[id],querySelectorAll:selector=>selector.includes('img')?[]:nodes.items.children};
 const fixture={documentKey:'doc',elements:[1,2,3].map(id=>({id:String(id),name:'E'+id,auth:{},instance:[],type:[]}))};
 const script=html.slice(html.indexOf('<script>')+8,html.indexOf('</script>')).replace('__DATA__',JSON.stringify(fixture));
 const ctx={document:dom,window:{chrome:{webview:{postMessage:value=>messages.push(value)}},setTimeout:cb=>{cb();return 0;},clearTimeout(){}}};
 vm.runInNewContext(script,ctx);
-assert.equal((html.match(/type="checkbox"/g)||[]).length,7);
+assert.equal((html.match(/type="checkbox"/g)||[]).length,8);
 assert(html.includes('title="Выбрать видимые" aria-label="Выбрать видимые"'));
 assert(html.includes('title="Снять выбор" aria-label="Снять выбор"'));
 assert(html.includes('background:#fff0dd'));
@@ -158,3 +158,28 @@ assert.equal(filter(variantsRows,'dn20',{system:true},false).length,0);
 assert.equal(filter(variantsRows,'разные значения',{shared:true},false).length,1);
 assert.equal(filter(variantsRows,'',{shared:true,system:true,project:true},true).length,1);
 console.log('Quick Properties independent searches and origin/readonly filters passed');
+
+// Russian natural sorting is sibling-local and stable by exact ID with an
+// ascending-by-default reversible control. Shift follows the displayed rows.
+const sortedFixture={documentKey:'sort',rootIds:['30','20','10','2'],selectedIds:['30','20','10','2'],elements:[
+ {id:'30',name:'Труба 10',familyKey:'f10',familyName:'Семейство 10',typeId:'30',typeName:'Тип 10',nestedIds:['52','51']},
+ {id:'20',name:'Труба 2',familyKey:'f2',familyName:'Семейство 2',typeId:'20',typeName:'Тип 10',nestedIds:[]},
+ {id:'10',name:'Труба 2',familyKey:'f2',familyName:'Семейство 2',typeId:'10',typeName:'Тип 2',nestedIds:[]},
+ {id:'2',name:'Арматура',familyKey:'f1',familyName:'Арматура',typeId:'2',typeName:'Тип',nestedIds:[]},
+ {id:'52',name:'Вложение 10',familyKey:'nf',familyName:'Вложение',typeId:'52',typeName:'Тип 10',nestedIds:[]},
+ {id:'51',name:'Вложение 2',familyKey:'nf',familyName:'Вложение',typeId:'51',typeName:'Тип 2',nestedIds:[]}
+]};
+const ids=rows=>Array.from(rows.map(row=>String(row.ids[0])));
+assert.deepStrictEqual(ids(ctx.window.inspectorRows(sortedFixture,true,{},'',undefined,true)),['2','10','20','30']);
+assert.deepStrictEqual(ids(ctx.window.inspectorRows(sortedFixture,true,{'instance:30':true},'',undefined,true)),['2','10','20','30','51','52']);
+assert.deepStrictEqual(ids(ctx.window.inspectorRows(sortedFixture,true,{'instance:30':true},'',undefined,false)),['30','52','51','10','20','2']);
+const groupedNames=rows=>Array.from(rows.map(row=>row.name));
+assert.deepStrictEqual(groupedNames(ctx.window.inspectorRows(sortedFixture,false,{},'',undefined,true)),['Арматура','Тип','Семейство 2','Тип 2','Тип 10','Семейство 10','Тип 10']);
+ctx.window.inspectorReply({data:sortedFixture});assert.equal(nodes.items.children.length,4);
+click(0);click(2,{shiftKey:true});assert.equal(nodes.count.textContent,'3 / 6');
+nodes.sortName.onclick();assert.equal(nodes.count.textContent,'3 / 6');assert.equal(nodes.items.children[0].attributes['aria-selected'],'false');
+click(0);click(2,{shiftKey:true});assert.equal(nodes.count.textContent,'3 / 6');
+nodes.sortName.onclick();assert.equal(nodes.items.children[0].attributes['aria-selected'],'false');
+const familyRows=aggregate([{instance:[{...row('family','Глубина','10','10'),origin:'family',readonly:true},{...row('other','Неизвестный','10','10'),origin:'other'}]}],'instance');
+assert.equal(filter(familyRows,'10',{family:true},true).length,1);assert.equal(filter(familyRows,'10',{other:true},true).length,0);
+console.log('Quick Properties natural sorting and family parameter filter passed');
