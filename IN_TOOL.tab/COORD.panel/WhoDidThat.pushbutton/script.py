@@ -27,22 +27,68 @@ def selection(uiapp):
     return doc, ids, (doc, tuple(sorted(id_value(x) for x in ids)))
 
 
-def parameters(element, doc, scope):
+def parameter_origin(param, doc, shared, cache=None):
+    """Classify only origins that the API confirms, not parameter names."""
+    if shared is True:
+        return 'shared'
+    try:
+        pid = id_value(param.Id)
+    except Exception:
+        return 'other'
+    if pid != -1 and cache is not None and pid in cache:
+        return cache[pid]
+    origin = 'other'
+    try:
+        built_in = param.Definition.BuiltInParameter
+        if built_in is not None and built_in != DB.BuiltInParameter.INVALID:
+            origin = 'system'
+    except Exception:
+        # Built-in parameter identifiers are negative; -1 is InvalidElementId.
+        if pid < -1:
+            origin = 'system'
+    if origin == 'other' and pid > 0 and shared is False:
+        try:
+            if not doc.IsFamilyDocument:
+                definition = doc.GetElement(param.Id)
+                if isinstance(definition, DB.SharedParameterElement):
+                    # Confirmed by the definition even if IsShared was inconsistent.
+                    origin = 'shared'
+                elif (isinstance(definition, DB.ParameterElement) and
+                      doc.ParameterBindings.Contains(definition.GetDefinition())):
+                    origin = 'project'
+        except Exception:
+            pass
+    if pid != -1 and cache is not None and origin != 'other':
+        cache[pid] = origin
+    return origin
+
+
+def parameters(element, doc, scope, source_cache=None):
     rows = []
     if not element:
         return rows
     for index, param in enumerate(element.Parameters):
         name = 'Параметр недоступен'
         key = scope + ':error:' + str(index)
+        readonly, shared, origin = None, None, 'other'
+        try:
+            readonly = bool(param.IsReadOnly)
+        except Exception:
+            pass
+        try:
+            shared = bool(param.IsShared)
+        except Exception:
+            pass
+        origin = parameter_origin(param, doc, shared, source_cache)
         try:
             name = param.Definition.Name
             try:
-                guid = str(param.GUID) if param.IsShared else None
+                guid = str(param.GUID) if origin == 'shared' else None
             except Exception:
                 guid = None
             key = scope + (':guid:' + guid if guid else ':id:' + str(id_value(param.Id)))
             storage = str(param.StorageType)
-            row = {'key': key, 'name': name, 'readonly': bool(param.IsReadOnly),
+            row = {'key': key, 'name': name, 'readonly': readonly, 'origin': origin,
                    'storage': storage, 'state': 'value', 'token': '', 'value': ''}
             if not param.HasValue:
                 row.update(state='unset', value='Не задано')
@@ -79,24 +125,115 @@ def parameters(element, doc, scope):
                         formatted = token
                 row['value'] = report.text_type(formatted)
         except Exception as exc:
-            row = {'key': key, 'name': name, 'readonly': True, 'storage': '',
+            row = {'key': key, 'name': name, 'readonly': readonly, 'origin': origin, 'storage': '',
                    'state': 'error', 'token': report.text_type(exc),
                    'value': 'Ошибка: {}'.format(exc)}
         rows.append(row)
     return sorted(rows, key=lambda row: (row['name'].lower(), row['key']))
 
 
+def type_info(element, doc, cache, source_cache):
+    """ElementType metadata, preview key and parameter rows are shared per snapshot."""
+    type_element_id = element.GetTypeId()
+    eid = id_value(type_element_id)
+    if eid < 0:
+        return None
+    if eid in cache:
+        return cache[eid]
+    kind = doc.GetElement(type_element_id)
+    if not kind:
+        cache[eid] = None
+        return None
+    category = ''
+    family_id = None
+    family_name = ''
+    try:
+        category = str(id_value(element.Category.Id)) if element.Category else ''
+    except Exception:
+        pass
+    try:
+        family = kind.Family
+        if family:
+            family_id = str(id_value(family.Id))
+            family_name = family.Name or ''
+    except Exception:
+        pass
+    if not family_name:
+        try:
+            family_name = kind.FamilyName or ''
+        except Exception:
+            pass
+    try:
+        type_name = kind.Name or ''
+    except Exception:
+        try:
+            type_name = DB.Element.Name.GetValue(kind) or ''
+        except Exception:
+            type_name = ''
+    info = {'typeId': str(eid), 'familyName': family_name, 'typeName': type_name,
+            'familyKey': 'id:' + family_id if family_id is not None else
+                         ('system:' + category + ':' + family_name if family_name else 'type:' + str(eid)),
+            'type': []}
+    try:
+        info['type'] = parameters(kind, doc, 'type', source_cache=source_cache)
+    except Exception as exc:
+        info['typeError'] = 'Параметры типа недоступны: {}'.format(exc)
+    cache[eid] = info
+    return info
+
+
+def is_shared_component(element):
+    """Show only positively confirmed Shared families, never ordinary nested geometry."""
+    try:
+        if not isinstance(element, DB.FamilyInstance):
+            return False
+        family = element.Symbol.Family
+        flag = family.get_Parameter(DB.BuiltInParameter.FAMILY_SHARED)
+        return flag is not None and flag.AsInteger() == 1
+    except Exception:
+        return False
+
+
+def subcomponent_ids(element):
+    try:
+        if isinstance(element, DB.FamilyInstance):
+            return list(element.GetSubComponentIds())
+    except Exception:
+        pass
+    return []
+
+
 def collect(doc, ids):
-    result = {'documentKey': str(id(doc)) if doc else '', 'elements': []}
+    result = {'documentKey': str(id(doc)) if doc else '', 'elements': [],
+              'rootIds': [], 'selectedIds': [], 'previews': {}, 'typeRows': {}}
     if not doc:
         result['message'] = 'Нет активного документа. Откройте документ и нажмите «Обновить».'
-    elif not ids:
+        return result
+    if not ids:
         result['message'] = 'Выберите элементы в модели и нажмите «Обновить».'
+        return result
+
+    entries, type_cache, parents, source_cache = {}, {}, {}, {}
+    initial, initial_seen = [], set()
     for element_id in ids:
-        item = {'id': str(id_value(element_id)), 'name': 'Элемент', 'category': '',
-                'auth': {}, 'instance': [], 'type': []}
+        key = str(id_value(element_id))
+        if key not in initial_seen:
+            initial_seen.add(key)
+            initial.append(key)
+    result['selectedIds'] = initial
+
+    def describe(element_id, element=None):
+        key = str(id_value(element_id))
+        if key in entries:
+            return entries[key]
+        item = {'id': key, 'name': 'Элемент', 'category': '',
+                'familyName': '', 'familyKey': 'element:' + key, 'typeName': '',
+                'typeId': '', 'nestedIds': [], 'auth': {}, 'instance': [], 'type': []}
+        entries[key] = item
+        result['elements'].append(item)
         try:
-            element = doc.GetElement(element_id)
+            if element is None:
+                element = doc.GetElement(element_id)
             if not element:
                 raise ValueError('Элемент больше не доступен.')
             try:
@@ -108,11 +245,18 @@ def collect(doc, ids):
             except Exception:
                 item['category'] = 'Без категории'
             try:
-                item['instance'] = parameters(element, doc, 'instance')
+                item['instance'] = parameters(element, doc, 'instance', source_cache=source_cache)
             except Exception as exc:
                 item['error'] = 'Параметры экземпляра недоступны: {}'.format(exc)
             try:
-                item['type'] = parameters(doc.GetElement(element.GetTypeId()), doc, 'type')
+                info = type_info(element, doc, type_cache, source_cache)
+                if info:
+                    # Type rows are identical for every instance of the same type.
+                    # Transfer them once across WebView instead of duplicating 75+ arrays.
+                    item.update({k: v for k, v in info.items() if k != 'type'})
+                    result['typeRows'][info['typeId']] = info['type']
+                    if info.get('typeError'):
+                        item['error'] = info['typeError']
             except Exception as exc:
                 item['error'] = 'Параметры типа недоступны: {}'.format(exc)
             if doc.IsWorkshared:
@@ -125,8 +269,73 @@ def collect(doc, ids):
                 item['auth_error'] = 'Авторство доступно только в модели с совместной работой.'
         except Exception as exc:
             item['error'] = report.text_type(exc)
-        result['elements'].append(item)
+        return item
+
+    # Iterative graph traversal: no recursion limit, duplicate rows or cyclic edges.
+    todo, expanded = [], set()
+    for element_id in ids:
+        describe(element_id)
+        todo.append(element_id)
+    while todo:
+        element_id = todo.pop()
+        parent = str(id_value(element_id))
+        if parent in expanded:
+            continue
+        expanded.add(parent)
+        try:
+            element = doc.GetElement(element_id)
+        except Exception:
+            continue
+        for child_id in subcomponent_ids(element):
+            child = str(id_value(child_id))
+            if child == parent or child in parents:
+                continue
+            ancestor = parent
+            while ancestor in parents and ancestor != child:
+                ancestor = parents[ancestor]
+            if ancestor == child:
+                continue
+            try:
+                nested = doc.GetElement(child_id)
+            except Exception:
+                continue
+            if not nested or not is_shared_component(nested):
+                continue
+            describe(child_id, nested)
+            parents[child] = parent
+            entries[parent]['nestedIds'].append(child)
+            todo.append(child_id)
+    result['rootIds'] = [key for key in initial if key not in parents]
     return result
+
+
+def preview_png(kind):
+    """Render a Revit type preview, not a document image or model mutation."""
+    bitmap = stream = None
+    try:
+        import clr
+        clr.AddReference('System.Drawing')
+        from System import Convert
+        from System.Drawing import Size
+        from System.Drawing.Imaging import ImageFormat
+        from System.IO import MemoryStream
+        bitmap = kind.GetPreviewImage(Size(64, 64))
+        if bitmap is None:
+            return ''
+        stream = MemoryStream()
+        bitmap.Save(stream, ImageFormat.Png)
+        if stream.Length > 65536:
+            return ''
+        return 'data:image/png;base64,' + report.text_type(Convert.ToBase64String(stream.ToArray()))
+    except Exception:
+        return ''
+    finally:
+        for resource in (stream, bitmap):
+            if resource is not None:
+                try:
+                    resource.Dispose()
+                except Exception:
+                    pass
 
 
 def find_webview(node):
@@ -153,8 +362,11 @@ class Handler(UI.IExternalEventHandler):
         if not c.active:
             c.cleanup()
             return
-        auto_only = c.pending_auto
-        c.pending = c.pending_auto = False
+        auto_only, previews_only = c.pending_auto, c.pending_preview
+        c.pending = c.pending_auto = c.pending_preview = False
+        if previews_only:
+            c.load_previews(uiapp)
+            return
         if auto_only and not c.auto_refresh:
             return
         try:
@@ -167,7 +379,7 @@ class Handler(UI.IExternalEventHandler):
 
 
 class Controller(object):
-    host_kind = 'pyrevit-output-v4'
+    host_kind = 'pyrevit-output-v5'
 
     def __init__(self, uiapp):
         self.uiapp, self.active, self.pending = uiapp, True, False
@@ -178,6 +390,11 @@ class Controller(object):
         self.auto_refresh = auto_refresh if type(auto_refresh) is bool else True
         self.pending_auto, self.attempted_signature = False, None
         self.force_auto = False
+        from collections import OrderedDict
+        self.preview_cache = OrderedDict()
+        self.preview_doc = None
+        self.preview_queue = []
+        self.pending_preview = False
         self.handler = self.event = self.window = self.output = self.browser = None
         self.message_handler, self.closed_handler = self.on_message, self.closed
         self.idling_handler = self.idling
@@ -234,6 +451,19 @@ class Controller(object):
         self.attempted_signature = signature
         self.force_auto = False
         snapshot = collect(doc, ids)
+        # Cache belongs to one active document; no cross-document ID reuse.
+        if self.preview_doc != doc:
+            self.preview_doc = doc
+            self.preview_cache.clear()
+        keys = []
+        seen = set()
+        for item in snapshot.get('elements', []):
+            key = item.get('typeId')
+            if key and key not in seen:
+                seen.add(key)
+                keys.append(key)
+        snapshot['previews'] = {key: self.preview_cache[key] for key in keys if key in self.preview_cache}
+        self.preview_queue = [key for key in keys if key not in self.preview_cache]
         if not self.active:
             return
         if self.bootstrapped:
@@ -246,20 +476,67 @@ class Controller(object):
     def request(self, auto=False):
         if not self.active:
             return
+        if not auto:
+            # Explicit refresh also refreshes thumbnails after family geometry edits.
+            self.preview_cache.clear()
         if self.pending:
-            if not auto:
-                self.pending_auto = False
+            if self.pending_preview or not auto:
+                self.pending_preview = False
+                self.pending_auto = auto
             return
         try:
             result = self.event.Raise()
             if str(result) in ('Accepted', 'Pending'):
                 self.pending = True
                 self.pending_auto = auto
+                self.pending_preview = False
                 self.send({'status': 'Ожидание обновления…'})
             else:
                 self.show_error('Не удалось запросить обновление: {}'.format(result))
         except Exception as exc:
             self.show_error('Не удалось запросить обновление: {}'.format(exc))
+
+    def request_previews(self):
+        if not self.active or self.pending or not self.preview_queue:
+            return
+        try:
+            if str(self.event.Raise()) in ('Accepted', 'Pending'):
+                self.pending = self.pending_preview = True
+                self.pending_auto = False
+            else:
+                self.preview_queue = []
+        except Exception:
+            # Preview failure can never block the property inspector.
+            self.preview_queue = []
+
+    def load_previews(self, uiapp):
+        try:
+            doc, _, signature = selection(uiapp)
+            if not doc or self.preview_doc != doc or self.state.stale(signature):
+                self.preview_queue = []
+                return
+            ready, started = {}, time.time()
+            # One slow GetPreviewImage cannot be interrupted, but never start a
+            # long series of API calls in the same Revit event (4 or 120 ms).
+            while self.preview_queue and len(ready) < 4:
+                key = self.preview_queue.pop(0)
+                image = ''
+                try:
+                    kind = doc.GetElement(DB.ElementId(int(key)))
+                    if kind:
+                        image = preview_png(kind)
+                except Exception:
+                    pass
+                ready[key] = image
+                self.preview_cache[key] = image
+                while len(self.preview_cache) > 160:
+                    self.preview_cache.popitem(last=False)
+                if time.time() - started >= 0.12:
+                    break
+            if ready:
+                self.send({'previews': ready})
+        except Exception:
+            self.preview_queue = []
 
     def on_message(self, sender, args):
         if not self.active:
@@ -304,6 +581,8 @@ class Controller(object):
             if self.failed:
                 return
             self.send({'status': 'Выделение или документ изменились · нажмите «Обновить»' if stale else '', 'stale': stale})
+            if not stale:
+                self.request_previews()
         except Exception as exc:
             if not self.failed:
                 self.show_error('Не удалось проверить выделение: {}'.format(exc))
@@ -363,6 +642,10 @@ class Controller(object):
         self.attempted_signature = None
         self.pending_auto = self.auto_refresh = self.force_auto = False
         self.javascript = None
+        self.preview_queue = []
+        self.preview_cache.clear()
+        self.preview_doc = None
+        self.pending_preview = False
 
 
 def main():

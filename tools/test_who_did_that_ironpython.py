@@ -34,6 +34,11 @@ c.active, c.pending, c.failed, c.bootstrapped = True, False, False, False
 c.last_check, c.state, c.output = 0, report.SelectionState(), Output()
 c.auto_refresh, c.pending_auto, c.attempted_signature = False, False, None
 c.force_auto = False
+from collections import OrderedDict
+c.preview_cache = OrderedDict()
+c.preview_doc = None
+c.preview_queue = []
+c.pending_preview = False
 c.uiapp = object()
 c.javascript = report.template(os.path.join(path, 'inspector.html'))[2]
 model_text = System.String.Concat('Дверь · ', 'café')
@@ -55,3 +60,20 @@ assert json.loads(c.output.scripts[-1][22:-2])['stale'] is False
 c.show_error('Ошибка · Дверь')
 assert json.loads(c.output.scripts[-1][22:-2])['status'] == 'Ошибка · Дверь'
 print('IronPython bootstrap, refresh, idling and error round trips passed')
+
+# Exercise the exact System.Drawing PNG encoding and bounded data URI in IronPython.
+import clr
+clr.AddReference('System.Drawing')
+from System.Drawing import Bitmap, Color
+from System import Convert
+class PreviewType(object):
+    def GetPreviewImage(self, size):
+        assert size.Width == 64 and size.Height == 64
+        image = Bitmap(size.Width, size.Height)
+        image.SetPixel(0, 0, Color.Blue)
+        return image
+uri = namespace['preview_png'](PreviewType())
+assert uri.startswith('data:image/png;base64,')
+assert list(Convert.FromBase64String(uri.split(',', 1)[1]))[:8] == [137, 80, 78, 71, 13, 10, 26, 10]
+assert namespace['preview_png'](object()) == ''
+print('IronPython .NET Bitmap PNG and fallback checks passed')

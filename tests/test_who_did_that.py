@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import importlib.util
 import pathlib
 import types
@@ -79,6 +80,10 @@ class InspectorTests(unittest.TestCase):
         c.last_check, c.state = 0, report.SelectionState()
         c.auto_refresh, c.pending_auto, c.attempted_signature = False, False, None
         c.force_auto = False
+        c.preview_cache = OrderedDict()
+        c.preview_doc = None
+        c.preview_queue = []
+        c.pending_preview = False
         c.config = mock.Mock()
         ns['script'] = types.SimpleNamespace(save_config=mock.Mock())
         c.event, c.output = mock.Mock(), mock.Mock()
@@ -148,7 +153,7 @@ class InspectorTests(unittest.TestCase):
         old_selection, old_collect = ns['selection'], ns['collect']
         self.addCleanup(lambda: ns.update(selection=old_selection, collect=old_collect))
         ns['selection'] = lambda app: (doc, current[:], (doc, tuple(current)))
-        ns['collect'] = lambda doc, ids: {'elements': ids[:]}
+        ns['collect'] = lambda doc, ids: {'elements': [{'id': str(value)} for value in ids]}
         c.state.recorded((doc, (1,)))
         def message(value):
             c.on_message(None, types.SimpleNamespace(TryGetWebMessageAsString=lambda: value))
@@ -281,6 +286,121 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(saves.call_count, 2)
         saved['auto_refresh'] = 'bad'
         self.assertTrue(fresh().auto_refresh)
+
+    def test_shared_nested_elements_deduplicate_and_cache_types(self):
+        def eid(value):
+            return types.SimpleNamespace(Value=value)
+        class Family:
+            def __init__(self, value, shared):
+                self.Id, self.Name, self.shared = eid(value), 'Family', shared
+            def get_Parameter(self, param):
+                if self.shared is None:
+                    return None
+                return types.SimpleNamespace(AsInteger=lambda: self.shared)
+        shared, plain, unknown = Family(110, 1), Family(120, 0), Family(130, None)
+        shared_type = types.SimpleNamespace(Id=eid(11), Name='Size', Family=shared, Parameters=[])
+        plain_type = types.SimpleNamespace(Id=eid(12), Name='Size', Family=plain, Parameters=[])
+        unknown_type = types.SimpleNamespace(Id=eid(13), Name='Unknown', Family=unknown, Parameters=[])
+        system_type = types.SimpleNamespace(Id=eid(14), Name='Pipe 40', FamilyName='Pipes', Parameters=[])
+        class Element:
+            def __init__(self, value, kind, children=()):
+                self.Id, self.Name, self.Symbol = eid(value), 'Element ' + str(value), kind
+                self.Category = types.SimpleNamespace(Id=eid(-200), Name='Category')
+                self.Parameters = []
+                self.children = [eid(child) for child in children]
+            def GetTypeId(self):
+                return self.Symbol.Id
+        class FamilyInstance(Element):
+            def GetSubComponentIds(self):
+                return self.children
+        elements = {1: FamilyInstance(1, shared_type, (2, 2, 3, 5, 999)), 2: FamilyInstance(2, shared_type, (4,)),
+                    3: FamilyInstance(3, plain_type), 4: FamilyInstance(4, shared_type, (1,)),
+                    5: FamilyInstance(5, unknown_type), 6: Element(6, system_type),
+                    11: shared_type, 12: plain_type, 13: unknown_type, 14: system_type}
+        doc = types.SimpleNamespace(IsWorkshared=False, GetElement=lambda value: elements.get(value.Value))
+        old_db, old_parameters = ns.get('DB'), ns['parameters']
+        ns['DB'] = types.SimpleNamespace(FamilyInstance=FamilyInstance, BuiltInParameter=types.SimpleNamespace(FAMILY_SHARED=1))
+        params = mock.Mock(return_value=[])
+        ns['parameters'] = params
+        try:
+            result = ns['collect'](doc, [eid(1), eid(2), eid(6), eid(1)])
+        finally:
+            ns['DB'], ns['parameters'] = old_db, old_parameters
+        rows = {item['id']:item for item in result['elements']}
+        self.assertEqual(len(result['elements']), 4)
+        self.assertEqual(result['selectedIds'], ['1', '2', '6'])
+        self.assertEqual(set(rows), {'1', '2', '4', '6'})
+        # Cyclic malformed fixture must still have a forest, not duplicate rows.
+        self.assertEqual(sum(len(row['nestedIds']) for row in rows.values()), 2)
+        self.assertEqual(len(result['rootIds']), 2)
+        self.assertEqual(rows['1']['familyKey'], rows['2']['familyKey'])
+        self.assertEqual(rows['6']['familyName'], 'Pipes')
+        self.assertEqual(rows['6']['typeName'], 'Pipe 40')
+        type_calls = [call for call in params.call_args_list if call.args[-1] == 'type']
+        self.assertEqual(len(type_calls), 2)
+        self.assertEqual(set(result['typeRows']), {'11', '14'})
+        self.assertTrue(all(not row['type'] for row in rows.values()))
+
+    def test_parameter_origin_is_confirmed_and_family_unknown_not_project(self):
+        class ParameterElement:
+            def GetDefinition(self):
+                return self
+        class SharedParameterElement(ParameterElement): pass
+        old_db = ns.get('DB')
+        ns['DB'] = types.SimpleNamespace(BuiltInParameter=types.SimpleNamespace(INVALID=-1),
+                                        ParameterElement=ParameterElement, SharedParameterElement=SharedParameterElement)
+        definitions = {101: ParameterElement(), 102: SharedParameterElement(), 103: object(), 104: ParameterElement()}
+        doc = types.SimpleNamespace(IsFamilyDocument=False, GetElement=lambda value: definitions.get(value.Value),
+                                    ParameterBindings=types.SimpleNamespace(Contains=lambda definition: definition is definitions[101]))
+        def param(pid, builtin=None):
+            definition = types.SimpleNamespace()
+            if builtin is not None:
+                definition.BuiltInParameter = builtin
+            return types.SimpleNamespace(Id=types.SimpleNamespace(Value=pid), Definition=definition)
+        origin = ns['parameter_origin']
+        try:
+            self.assertEqual(origin(param(103), doc, True), 'shared')
+            self.assertEqual(origin(param(-100, -100), doc, False), 'system')
+            self.assertEqual(origin(param(-100), doc, False), 'system')
+            self.assertEqual(origin(param(-1, -1), doc, False), 'other')
+            self.assertEqual(origin(param(-100, -1), doc, False), 'other')
+            self.assertEqual(origin(param(101, -1), doc, False), 'project')
+            self.assertEqual(origin(param(102, -1), doc, False), 'shared')
+            self.assertEqual(origin(param(103, -1), doc, False), 'other')
+            self.assertEqual(origin(param(104, -1), doc, False), 'other')
+            self.assertEqual(origin(param(101, -1), doc, None), 'other')
+            doc.IsFamilyDocument = True
+            self.assertEqual(origin(param(101, -1), doc, False), 'other')
+        finally:
+            ns['DB'] = old_db
+
+    def test_preview_batches_cache_by_document_and_stop_on_stale_selection(self):
+        c = self.controller()
+        doc = types.SimpleNamespace(GetElement=lambda value: value)
+        signature = (doc, (1,))
+        old_selection, old_collect, old_db, old_preview = ns['selection'], ns['collect'], ns.get('DB'), ns['preview_png']
+        ns['selection'] = lambda app: (doc, [], signature)
+        ns['collect'] = lambda doc, ids: {'elements': [{'id': str(i), 'typeId': str(10 + i % 5)} for i in range(75)]}
+        ns['DB'] = types.SimpleNamespace(ElementId=lambda value: value)
+        preview = mock.Mock(side_effect=lambda kind: 'data:image/png;base64,AAAA' if kind != 13 else '')
+        ns['preview_png'] = preview
+        try:
+            c.update(c.uiapp)
+            self.assertEqual(c.preview_queue, ['10', '11', '12', '13', '14'])
+            c.request_previews(); c.handler.Execute(c.uiapp)
+            self.assertEqual(preview.call_count, 4)
+            c.request_previews(); c.handler.Execute(c.uiapp)
+            self.assertEqual(preview.call_count, 5)
+            c.update(c.uiapp)
+            self.assertEqual(c.preview_queue, [])
+            self.assertEqual(preview.call_count, 5)
+            c.preview_cache.clear();c.update(c.uiapp)
+            signature = (doc, (2,))
+            c.load_previews(c.uiapp)
+            self.assertEqual(preview.call_count, 5)
+            self.assertEqual(c.preview_queue, [])
+        finally:
+            ns.update(selection=old_selection, collect=old_collect, DB=old_db, preview_png=old_preview)
 
     def test_no_document_and_empty_selection(self):
         self.assertIn('Нет активного', ns['collect'](None, [])['message'])
